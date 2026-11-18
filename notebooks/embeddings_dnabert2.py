@@ -30,14 +30,11 @@ def _(mo):
     mo.md(r"""
     # Эмбеддинги DNABERT-2
 
-    Один исходный пик — один пример. Используем только chr1–22, chrX, chrY.
+    Один исходный пик соответствует одному примеру. Используем chr1-22, chrX, chrY.
     Метка общей группы ставится по перекрытию **исходных** пиков не менее
     25% длины каждого пика; затем длинные пики обрезаются до 2560 bp вокруг summit.
-    Эмбеддинг — среднее последнего скрытого слоя по непустым токенам.
-    Инференс запускается отдельно кнопкой ниже. Сохранённые результаты
-    загружаются при открытии notebook. Исходные графики используют одну PCA;
-    для сравнения с негативами дополнительно рассчитывается PCA общего набора.
-    Запускать ноутбук из `repo/`, чтобы пути `data/` работали.
+    Эмбеддинг: среднее последнего скрытого слоя по непустым токенам.
+    Графики строятся по сохранённым эмбеддингам.
     """)
     return
 
@@ -101,33 +98,16 @@ def _(SequenceDataset, examples):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## Пакетный инференс
+    ## Эмбеддинги пиков
 
-    Используется локальная копия checkpoint, закреплённая в `scripts/fetch_dnbert2.py`.
-    Кнопка запускает весь подготовленный набор; для полного прогона нужен GPU.
-    Результат: `artifacts/dnabert2_embeddings.pt` — эмбеддинги, метаданные
-    каждого пика и revision checkpoint в одном файле.
+    `artifacts/dnabert2_embeddings.pt`: эмбеддинги и метаданные пиков.
     """)
     return
 
 
 @app.cell
-def _(mo):
-    batch_size = mo.ui.number(start=1, step=1, value=16, label="Batch size")
-    run_embeddings = mo.ui.run_button(label="Извлечь все эмбеддинги")
-    mo.hstack([batch_size, run_embeddings])
-    return batch_size, run_embeddings
-
-
-@app.cell
-def _(batch_size, dataset, examples, mo, run_embeddings):
-    from rloops_llm_research.dnabert2_embeddings import (
-        OUTPUT_PATH, extract_embeddings, load_embeddings, save_embeddings,
-    )
-
-    if run_embeddings.value:
-        new_embeddings, peak_ids = extract_embeddings(dataset, batch_size=int(batch_size.value))
-        save_embeddings(OUTPUT_PATH, new_embeddings, examples.drop(columns="sequence"), peak_ids)
+def _(dataset, examples, mo):
+    from rloops_llm_research.dnabert2_embeddings import OUTPUT_PATH, load_embeddings
 
     mo.stop(not OUTPUT_PATH.exists(),
             mo.md("Эмбеддинги ещё не сохранены. После кластерного прогона откройте notebook снова."))
@@ -136,19 +116,16 @@ def _(batch_size, dataset, examples, mo, run_embeddings):
     check_columns = ["peak_id", "source", "group", "chr", "window_start", "window_end"]
     if not metadata[check_columns].equals(expected[check_columns]):
         raise ValueError("Сохранённые метаданные не совпадают с текущей подготовкой пиков")
-    mo.md(f"Загружено **{len(metadata):,} × {embeddings.shape[1]}** эмбеддингов.")
+    mo.md(f"Пики: **{len(metadata):,}**, размерность: **{embeddings.shape[1]}**.")
     return embeddings, metadata
 
 
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## Два вида одной проекции
+    ## PCA пиков
 
-    PCA рассчитывается один раз по всем эмбеддингам. Выберите пару из первых
-    трёх компонент; оба графика используют одни оси, меняются только метки
-    точек. Знак каждой оси произволен. Видимое разделение в PCA само по себе
-    не доказывает существование биологических классов.
+    Одна PCA для всех пиков. Знак осей произволен.
     """)
     return
 
@@ -170,27 +147,10 @@ def _(embeddings):
 
 
 @app.cell
-def _(mo):
-    component_pair = mo.ui.dropdown(
-        options=["PC1 × PC2", "PC1 × PC3", "PC2 × PC3"],
-        value="PC1 × PC2", label="Оси PCA",
-    )
-    point_size = mo.ui.slider(start=1, stop=8, step=1, value=3, label="Размер точек")
-    opacity = mo.ui.slider(start=0.1, stop=0.9, step=0.1, value=0.35, label="Прозрачность")
-    mo.hstack([component_pair, point_size, opacity])
-    return component_pair, opacity, point_size
-
-
-@app.cell
-def _(component_pair, explained, metadata, opacity, point_size, projection):
+def _(explained, metadata, projection):
     import matplotlib.pyplot as plt
 
-    def draw_plot(column, categories, title, pair=None):
-        horizontal, vertical = {
-            "PC1 × PC2": (0, 1), "PC1 × PC3": (0, 2), "PC2 × PC3": (1, 2),
-        }[pair or component_pair.value]
-        fig, ax = plt.subplots(figsize=(9, 7), layout="constrained")
-        fig.patch.set_facecolor("white")
+    def draw_plot(ax, column, categories, title, horizontal, vertical):
         ax.set_facecolor("white")
         colors = {"S9.6": "#247BA0", "dRNH": "#E76F51",
                   "S9.6_only": "#247BA0", "dRNH_only": "#E76F51",
@@ -201,7 +161,7 @@ def _(component_pair, explained, metadata, opacity, point_size, projection):
             selected = metadata[column].eq(value).to_numpy()
             ax.scatter(
                 projection[selected, horizontal], projection[selected, vertical],
-                s=point_size.value, alpha=opacity.value,
+                s=3, alpha=0.35,
                 c=colors[value], edgecolors="none", rasterized=True,
                 label=f"{label} (n={selected.sum():,})",
             )
@@ -215,26 +175,22 @@ def _(component_pair, explained, metadata, opacity, point_size, projection):
         ax.spines[["top", "right"]].set_visible(False)
         ax.spines[["bottom", "left"]].set_color(ink)
         ax.legend(frameon=False, markerscale=4, loc="best", labelcolor=ink)
-        return fig
-
-    source_plot = draw_plot(
+    comparison_fig, comparison_axes = plt.subplots(1, 2, figsize=(15, 5.5), layout="constrained")
+    comparison_fig.patch.set_facecolor("white")
+    draw_plot(
+        comparison_axes[0],
         "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "DNABERT-2 · исходные наборы",
+        "Исходные наборы", 0, 1,
     )
-    source_plot
-    return (draw_plot,)
-
-
-@app.cell
-def _(draw_plot):
-    groups_plot = draw_plot(
+    draw_plot(
+        comparison_axes[1],
         "group",
         [("S9.6_only", "S9.6-only"), ("dRNH_only", "dRNH-only"),
          ("shared", "shared ≥25%")],
-        "DNABERT-2 · группы по перекрытию",
+        "Группы по перекрытию", 0, 1,
     )
-    groups_plot
-    return
+    comparison_fig
+    return (draw_plot,)
 
 
 @app.cell(hide_code=True)
@@ -242,30 +198,30 @@ def _(mo):
     mo.md(r"""
     ## Дополнительные плоскости PCA
 
-    Те же эмбеддинги S9.6 и dRNH в плоскостях PC1 × PC3 и PC2 × PC3.
-    Оси взяты из той же PCA, что и графики выше. Смена плоскости меняет
-    вид облаков, но сама по себе не доказывает разделение классов.
+    PC1 × PC3 и PC2 × PC3 той же PCA.
     """)
     return
 
 
 @app.cell
 def _(draw_plot):
-    pc13_plot = draw_plot(
-        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "DNABERT-2 · PC1 × PC3", pair="PC1 × PC3",
-    )
-    pc13_plot
-    return
+    import matplotlib.pyplot as _alternative_plt
 
-
-@app.cell
-def _(draw_plot):
-    pc23_plot = draw_plot(
-        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "DNABERT-2 · PC2 × PC3", pair="PC2 × PC3",
+    alternative_fig, alternative_axes = _alternative_plt.subplots(
+        1, 2, figsize=(15, 5.5), layout="constrained"
     )
-    pc23_plot
+    alternative_fig.patch.set_facecolor("white")
+    draw_plot(
+        alternative_axes[0],
+        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
+        "PC1 × PC3", 0, 2,
+    )
+    draw_plot(
+        alternative_axes[1],
+        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
+        "PC2 × PC3", 1, 2,
+    )
+    alternative_fig
     return
 
 
@@ -274,7 +230,7 @@ def _(mo):
     mo.md(r"""
     ## Пики и случайные геномные негативы
 
-    Негативы — 71 056 неперекрывающихся окон hg38 по 2 kb, выбранных после
+    Негативы: 71 056 неперекрывающихся окон hg38 по 2 kb, выбранных после
     исключения окон с пиками S9.6/dRNH, ENCODE blacklist и >50% `N`.
     Первый график сохраняет PCA по одним пикам; второй заново рассчитывает
     PCA по пикам и негативам. Оба показывают только PC1 × PC2.
@@ -366,12 +322,10 @@ def _(mo):
     mo.md(r"""
     ## Геномные категории по четырём группам
 
-    Считаем **исходные пики**, а не обрезанные окна. Для каждой группы показана
-    доля её пиков с пересечением аннотации хотя бы на 1 bp. Семь геномных
-    категорий взяты из GENCODE v32, pELS (proximal enhancer-like) и dELS
-    (distal enhancer-like) — из ENCODE SCREEN V4 (hg38).
-    Категории могут перекрываться, поэтому проценты по столбцу не суммируются
-    до 100%. Порог shared — ≥25% длины самого пика.
+    Доли исходных пиков с пересечением аннотации хотя бы на 1 bp.
+    Семь геномных категорий: GENCODE v32. pELS и dELS: ENCODE SCREEN V4 (hg38).
+    Категории перекрываются; сумма долей может превышать 100%.
+    Shared: перекрытие ≥25% длины пика.
     """)
     return
 
@@ -442,22 +396,6 @@ def _(metadata, mo):
         f"<table style='border-collapse: collapse; width: 100%; font-size: 0.9rem;'>"
         f"<thead><tr>{heading}</tr></thead><tbody>{body}</tbody></table></div>"
     )
-    return
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    ## Экспорт
-
-    После сохранения эмбеддингов notebook можно открыть в `marimo edit` и
-    менять оформление графиков. PDF с выполненными ячейками без листинга кода:
-
-    ```bash
-    .venv/bin/marimo export pdf notebooks/embeddings_dnabert2.py \
-      -o artifacts/dnabert2_embeddings_report.pdf --no-include-inputs --force
-    ```
-    """)
     return
 
 
