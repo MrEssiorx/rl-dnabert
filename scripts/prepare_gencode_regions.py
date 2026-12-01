@@ -3,7 +3,7 @@
 This is an explicit approximation of the seven Z-DNABERT categories, not a
 claim that their unpublished annotation rules have been reproduced exactly.
 Run from repo/: python scripts/prepare_gencode_regions.py \
-  data/gencode.v32.annotation.gtf.gz data/hg38.fa.fai data/annotations/gencode_v32
+  data/gencode.v50.basic.annotation.gtf.gz data/hg38.fa.fai data/annotations/gencode_v50_basic
 """
 
 from __future__ import annotations

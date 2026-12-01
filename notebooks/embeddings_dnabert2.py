@@ -323,7 +323,7 @@ def _(mo):
     ## Геномные категории по четырём группам
 
     Доли исходных пиков с пересечением аннотации хотя бы на 1 bp.
-    Семь геномных категорий: GENCODE v32. pELS и dELS: ENCODE SCREEN V4 (hg38).
+    Семь геномных категорий: GENCODE v50 Basic. pELS и dELS: ENCODE SCREEN V4 (hg38).
     Категории перекрываются; сумма долей может превышать 100%.
     Shared: перекрытие ≥25% длины пика.
     """)
@@ -360,7 +360,7 @@ def _(metadata, mo):
         "pELS": "pELS", "dELS": "dELS",
     }
     annotation_paths = {
-        key: Path("data/annotations/gencode_v32") / f"{key}.bed"
+        key: Path("data/annotations/gencode_v50_basic") / f"{key}.bed"
         for key in categories if key not in ("pELS", "dELS")
     }
     annotation_paths.update({

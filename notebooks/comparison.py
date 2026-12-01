@@ -269,7 +269,7 @@ def _(mo):
     mo.md(r"""
     ## Геномные аннотации и внешние варианты
 
-    Таблица ниже запускает `scripts/interval_overlap.py` для исходных пиков.
+    Геномные категории построены по GENCODE v50 Basic (hg38).
     В каждой строке показана доля **пиков** с перекрытием аннотации хотя бы на
     1 bp; знаменатель — пики на chr1–22, chrX, chrY. Один пик может пересечь
     несколько категорий. pELS и dELS — кандидатные энхансерные элементы ENCODE
@@ -288,7 +288,7 @@ def _(mo, pd):
     import sys
     from pathlib import Path
 
-    annotation_dir = Path("data/annotations/gencode_v32")
+    annotation_dir = Path("data/annotations/gencode_v50_basic")
     annotation_paths = {
         name: annotation_dir / f"{name}.bed"
         for name in ("promoter", "5utr", "exon", "intron", "3utr", "downstream", "distal_intergenic")
