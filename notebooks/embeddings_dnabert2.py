@@ -1,27 +1,51 @@
 import marimo
 
 __generated_with = "0.25.1"
-app = marimo.App(width="medium")
+app = marimo.App(width="full")
 
 
 @app.cell
 def _():
     import marimo as mo
+    import numpy as np
     import pandas as pd
+    import torch
+    import matplotlib.pyplot as plt
+    from pathlib import Path
+    import sys
+    from collections import defaultdict
+    from html import escape
 
     from rloops_llm_research.peaks import NARROWPEAK_COLUMNS, prepare_peak_table
     from rloops_llm_research.cutting import crop_around_summit
     from rloops_llm_research.sequences import attach_fasta
     from rloops_llm_research.model_inputs import SequenceDataset
+    from rloops_llm_research.dnabert2_embeddings import OUTPUT_PATH, load_embeddings
+
+    pca_seed = 2026
+
+    def fit_pca(centered):
+        torch.manual_seed(pca_seed)
+        return torch.pca_lowrank(centered, q=8, center=False, niter=5)
 
     return (
         NARROWPEAK_COLUMNS,
+        OUTPUT_PATH,
+        Path,
         SequenceDataset,
         attach_fasta,
         crop_around_summit,
+        defaultdict,
+        escape,
+        fit_pca,
+        load_embeddings,
         mo,
+        np,
         pd,
+        plt,
         prepare_peak_table,
+        sys,
+        torch,
     )
 
 
@@ -92,7 +116,7 @@ def _(lengths):
 def _(SequenceDataset, examples):
     dataset = SequenceDataset(examples)
     assert len(dataset) == len(examples)
-    return (dataset,)
+    return
 
 
 @app.cell(hide_code=True)
@@ -106,8 +130,7 @@ def _(mo):
 
 
 @app.cell
-def _(dataset, examples, mo):
-    from rloops_llm_research.dnabert2_embeddings import OUTPUT_PATH, load_embeddings
+def _(OUTPUT_PATH, examples, load_embeddings, mo):
 
     mo.stop(not OUTPUT_PATH.exists(),
             mo.md("Эмбеддинги ещё не сохранены. После кластерного прогона откройте notebook снова."))
@@ -131,71 +154,80 @@ def _(mo):
 
 
 @app.cell
-def _(embeddings):
-    import torch as _torch
+def _(fit_pca, plt, torch):
+    def project_pca(*batches, components=2):
+        matrix = torch.cat(batches).float()
+        matrix.sub_(matrix.mean(dim=0))
+        _, values, axes = fit_pca(matrix)
+        explained = (values[:components].square() / matrix.square().sum()).tolist()
+        return (matrix @ axes[:, :components]).numpy(), explained
 
-    mean_embedding = embeddings.float().mean(dim=0)
-    centered = embeddings.float() - mean_embedding
-    with _torch.random.fork_rng(devices=[]):
-        _torch.manual_seed(2026)
-        _, singular_values, directions = _torch.pca_lowrank(
-            centered, q=8, center=False, niter=5
-        )
-    projection = (centered @ directions[:, :3]).numpy()
-    explained = (singular_values[:3].square() / centered.square().sum()).tolist()
-    return directions, explained, mean_embedding, projection
+    def pca_figure(columns=1):
+        size = (9, 7) if columns == 1 else (15, 5.5)
+        fig, axes = plt.subplots(1, columns, figsize=size, layout="constrained", squeeze=False)
+        fig.patch.set_facecolor("white")
+        return fig, axes[0]
 
-
-@app.cell
-def _(explained, metadata, projection):
-    import matplotlib.pyplot as plt
-
-    def draw_plot(ax, column, categories, title, horizontal, vertical):
-        ax.set_facecolor("white")
-        colors = {"S9.6": "#247BA0", "dRNH": "#E76F51",
-                  "S9.6_only": "#247BA0", "dRNH_only": "#E76F51",
-                  "shared": "#7869AC"}
-        if set(metadata[column]) != {value for value, _ in categories}:
-            raise ValueError(f"Неожиданные метки в {column}: {set(metadata[column])}")
-        for value, label in categories:
-            selected = metadata[column].eq(value).to_numpy()
-            ax.scatter(
-                projection[selected, horizontal], projection[selected, vertical],
-                s=3, alpha=0.35,
-                c=colors[value], edgecolors="none", rasterized=True,
-                label=f"{label} (n={selected.sum():,})",
-            )
+    def plot_pca(ax, layers, explained, title, *, axes=(0, 1), point_size=3):
+        horizontal, vertical = axes
         ink = "#20252B"
+        ax.set_facecolor("white")
+        for points, label, color, alpha in layers:
+            ax.scatter(
+                points[:, horizontal], points[:, vertical], s=point_size, alpha=alpha,
+                c=color, edgecolors="none", rasterized=True, label=f"{label} (n={len(points):,})",
+            )
         ax.set_title(title, color=ink)
-        ax.set_xlabel(f"PC{horizontal + 1} · {explained[horizontal]:.1%} дисперсии", color=ink)
-        ax.set_ylabel(f"PC{vertical + 1} · {explained[vertical]:.1%} дисперсии", color=ink)
+        for setter, component in ((ax.set_xlabel, horizontal), (ax.set_ylabel, vertical)):
+            setter(f"PC{component + 1} · {explained[component]:.1%} дисперсии", color=ink)
         ax.tick_params(colors=ink)
         ax.grid(color="#E6E9ED", linewidth=0.7)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
         ax.spines[["bottom", "left"]].set_color(ink)
         ax.legend(frameon=False, markerscale=4, loc="best", labelcolor=ink)
-    comparison_fig, comparison_axes = plt.subplots(1, 2, figsize=(15, 5.5), layout="constrained")
-    comparison_fig.patch.set_facecolor("white")
-    draw_plot(
-        comparison_axes[0],
-        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "Исходные наборы", 0, 1,
+
+    return pca_figure, plot_pca, project_pca
+
+
+@app.cell
+def _(metadata):
+    source_styles = (
+        ("S9.6", "S9.6", "#247BA0"),
+        ("dRNH", "dRNH", "#E76F51"),
     )
-    draw_plot(
-        comparison_axes[1],
-        "group",
-        [("S9.6_only", "S9.6-only"), ("dRNH_only", "dRNH-only"),
-         ("shared", "shared ≥25%")],
-        "Группы по перекрытию", 0, 1,
+    shared_styles = (
+        ("S9.6_only", "S9.6-only", "#247BA0"),
+        ("dRNH_only", "dRNH-only", "#E76F51"),
+        ("shared", "shared ≥25%", "#7869AC"),
     )
+
+    def peak_layers(coords, *, shared=False, alpha=0.35):
+        column = "group" if shared else "source"
+        styles = shared_styles if shared else source_styles
+        if set(metadata[column]) != {value for value, _, _ in styles}:
+            raise ValueError(f"Неожиданные метки в {column}")
+        return [
+            (coords[metadata[column].eq(value).to_numpy()], label, color, alpha)
+            for value, label, color in styles
+        ]
+
+    return peak_layers, source_styles
+
+
+@app.cell
+def _(embeddings, pca_figure, peak_layers, plot_pca, project_pca):
+    projection, explained = project_pca(embeddings, components=3)
+    comparison_fig, (sources_ax, shared_ax) = pca_figure(2)
+    plot_pca(sources_ax, peak_layers(projection), explained, "Исходные наборы")
+    plot_pca(shared_ax, peak_layers(projection, shared=True), explained, "Группы по перекрытию")
     comparison_fig
-    return (draw_plot,)
+    return explained, projection
 
 
 @app.cell(hide_code=True)
 def _(mo):
-    mo.md(r"""
+    mo.md("""
     ## Дополнительные плоскости PCA
 
     PC1 × PC3 и PC2 × PC3 той же PCA.
@@ -204,23 +236,10 @@ def _(mo):
 
 
 @app.cell
-def _(draw_plot):
-    import matplotlib.pyplot as _alternative_plt
-
-    alternative_fig, alternative_axes = _alternative_plt.subplots(
-        1, 2, figsize=(15, 5.5), layout="constrained"
-    )
-    alternative_fig.patch.set_facecolor("white")
-    draw_plot(
-        alternative_axes[0],
-        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "PC1 × PC3", 0, 2,
-    )
-    draw_plot(
-        alternative_axes[1],
-        "source", [("S9.6", "S9.6"), ("dRNH", "dRNH")],
-        "PC2 × PC3", 1, 2,
-    )
+def _(explained, pca_figure, peak_layers, plot_pca, projection):
+    alternative_fig, (pc13_ax, pc23_ax) = pca_figure(2)
+    plot_pca(pc13_ax, peak_layers(projection), explained, "PC1 × PC3", axes=(0, 2))
+    plot_pca(pc23_ax, peak_layers(projection), explained, "PC2 × PC3", axes=(1, 2))
     alternative_fig
     return
 
@@ -232,88 +251,409 @@ def _(mo):
 
     Негативы: 71 056 неперекрывающихся окон hg38 по 2 kb, выбранных после
     исключения окон с пиками S9.6/dRNH, ENCODE blacklist и >50% `N`.
-    Первый график сохраняет PCA по одним пикам; второй заново рассчитывает
-    PCA по пикам и негативам. Оба показывают только PC1 × PC2.
+    PCA рассчитывается отдельно для всех пиков с негативами, для S9.6 с
+    негативами и для dRNH с негативами. Два графика общего набора используют
+    одинаковые координаты и различаются окраской shared. Показаны PC1 × PC2.
     """)
     return
 
 
 @app.cell
-def _(mo):
-    from pathlib import Path as _NegativePath
-    from rloops_llm_research.dnabert2_embeddings import load_embeddings as _load_negative_embeddings
-
-    negative_path = _NegativePath("artifacts/dnabert2_negative_embeddings.pt")
+def _(Path, load_embeddings, mo):
+    negative_path = Path("artifacts/dnabert2_negative_embeddings.pt")
     mo.stop(not negative_path.exists(), mo.md(
         "Эмбеддинги негативов ещё не сохранены; графики появятся после кластерного запуска."
     ))
-    negative_embeddings, negative_metadata = _load_negative_embeddings(negative_path)
+    negative_embeddings, negative_metadata = load_embeddings(negative_path)
     if len(negative_metadata) != 71056 or not negative_metadata["source"].eq("negative").all():
         raise ValueError("Unexpected negative embeddings metadata")
     mo.md(f"Загружено **{len(negative_metadata):,}** негативов.")
-    return negative_embeddings, negative_metadata
+    return (negative_embeddings,)
 
 
 @app.cell
-def _(embeddings, explained, mean_embedding, directions, metadata,
-          negative_embeddings, negative_metadata, projection):
-    import matplotlib.pyplot as _plt
+def _(
+    embeddings,
+    negative_embeddings,
+    pca_figure,
+    peak_layers,
+    plot_pca,
+    project_pca,
+):
+    combined_xy, combined_explained = project_pca(embeddings, negative_embeddings)
+    peak_xy, negative_xy = combined_xy[:len(embeddings)], combined_xy[len(embeddings):]
+    background = [(negative_xy, "Негативы", "#777777", 0.18)]
+    combined_pca_fig, (combined_ax, combined_shared_ax) = pca_figure(2)
+    plot_pca(combined_ax, background + peak_layers(peak_xy, alpha=0.3),
+             combined_explained, "S9.6, dRNH и негативы")
+    plot_pca(combined_shared_ax, background + peak_layers(peak_xy, shared=True, alpha=0.3),
+             combined_explained, "Группы по перекрытию и негативы")
+    combined_pca_fig
+    return
 
-    def draw_with_negatives(positive_xy, negative_xy, variances, title):
-        fig, ax = _plt.subplots(figsize=(9, 7), layout="constrained")
-        fig.patch.set_facecolor("white")
-        ax.set_facecolor("white")
-        ax.scatter(negative_xy[:, 0], negative_xy[:, 1], s=3, alpha=0.18,
-                   c="#777777", edgecolors="none", rasterized=True,
-                   label=f"Негативы (n={len(negative_metadata):,})")
-        for source, color in (("S9.6", "#247BA0"), ("dRNH", "#E76F51")):
-            selected = metadata["source"].eq(source).to_numpy()
-            ax.scatter(positive_xy[selected, 0], positive_xy[selected, 1],
-                       s=3, alpha=0.3, c=color, edgecolors="none", rasterized=True,
-                       label=f"{source} (n={selected.sum():,})")
-        ink = "#20252B"
-        ax.set_title(title, color=ink)
-        ax.set_xlabel(f"PC1 · {variances[0]:.1%} дисперсии", color=ink)
-        ax.set_ylabel(f"PC2 · {variances[1]:.1%} дисперсии", color=ink)
-        ax.tick_params(colors=ink)
-        ax.grid(color="#E6E9ED", linewidth=0.7)
-        ax.set_axisbelow(True)
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.spines[["bottom", "left"]].set_color(ink)
-        ax.legend(frameon=False, markerscale=4, labelcolor=ink)
+
+@app.cell
+def _(
+    embeddings,
+    metadata,
+    negative_embeddings,
+    pca_figure,
+    plot_pca,
+    project_pca,
+    source_styles,
+):
+    pair_fig, pair_axes = pca_figure(2)
+    for ax, (source, source_label, color) in zip(pair_axes, source_styles, strict=True):
+        positives = embeddings[metadata["source"].eq(source).to_numpy(copy=True)]
+        pair_xy, pair_explained = project_pca(positives, negative_embeddings)
+        plot_pca(ax, [
+            (pair_xy[len(positives):], "Негативы", "#777777", 0.18),
+            (pair_xy[:len(positives)], source_label, color, 0.3),
+        ], pair_explained, f"PCA: {source} и негативы")
+    pair_fig
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    ## PCA пиков и геномных аннотаций
+
+    PCA и пределы осей рассчитаны по полным наборам. На графиках показана
+    случайная выборка до 5 000 точек на группу для Z-DNA и GQ и до 1 500
+    точек на группу для генных категорий и энхансеров. Seed: 2026.
+    """)
+    return
+
+
+@app.cell
+def _(
+    Path,
+    embeddings,
+    load_embeddings,
+    mo,
+    np,
+    peak_layers,
+    plot_pca,
+    project_pca,
+):
+    def plot_annotations(ax, annotations, title, *, max_points, alpha):
+        directory = Path("artifacts/annotation_embeddings")
+        missing = [key for key, _, _ in annotations if not (directory / f"{key}.pt").is_file()]
+        mo.stop(bool(missing), mo.md(f"Нет файлов эмбеддингов: {', '.join(missing)}."))
+        batches = [embeddings]
+        for key, _, _ in annotations:
+            vectors, records = load_embeddings(directory / f"{key}.pt")
+            if records.empty or not records["source"].eq(key).all():
+                raise ValueError(f"{key}: неожиданные метки эмбеддингов")
+            batches.append(vectors)
+        coords, variances = project_pca(*batches)
+        offset = len(embeddings)
+        layers = []
+        for (_, label, color), batch in zip(annotations, batches[1:], strict=True):
+            end = offset + len(batch)
+            layers.append((coords[offset:end], label, color, alpha))
+            offset = end
+        layers += peak_layers(coords[:len(embeddings)], alpha=alpha)
+        rng = np.random.default_rng(2026)
+        sampled = []
+        for points, label, color, opacity in layers:
+            if len(points) > max_points:
+                indices = rng.choice(len(points), max_points, replace=False)
+                points = points[np.sort(indices)]
+            sampled.append((points, label, color, opacity))
+        plot_pca(ax, sampled, variances, title, point_size=5)
+        ax.update_datalim(coords)
+        ax.autoscale_view()
+        for marker in ax.get_legend().legend_handles:
+            marker.set_alpha(1)
+
+    return (plot_annotations,)
+
+
+@app.cell
+def plot_flipons(pca_figure, plot_annotations):
+    flipon_fig, (flipon_ax,) = pca_figure()
+    plot_annotations(flipon_ax, (
+        ("z_dna", "Z-DNABERT", "#6F4A8E"),
+        ("gq", "GQ-DNABERT", "#428A63"),
+    ), "Пики и предсказания Z-DNA / GQ", max_points=5_000, alpha=0.36)
+    flipon_fig
+    return
+
+
+@app.cell
+def plot_genomic_context(pca_figure, plot_annotations):
+    context_fig, (genes_ax, enhancers_ax) = pca_figure(2)
+    plot_annotations(genes_ax, (
+        ("promoter", "Промоторы", "#6F4A8E"),
+        ("exon", "Экзоны", "#428A63"),
+        ("intron", "Интроны", "#B69900"),
+    ), "Пики и генные категории", max_points=1_500, alpha=0.40)
+    plot_annotations(enhancers_ax, (
+        ("pELS", "pELS", "#6F4A8E"),
+        ("dELS", "dELS", "#428A63"),
+    ), "Пики и энхансеры", max_points=1_500, alpha=0.40)
+    context_fig
+    return
+
+
+@app.cell
+def _(Path, sys):
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    from interval_overlap import count_hits, merge_intervals, read_intervals
+
+    categories = {
+        "promoter": "Promoter", "5utr": "5′UTR", "exon": "Exon",
+        "intron": "Intron", "3utr": "3′UTR", "downstream": "Downstream",
+        "distal_intergenic": "Distal intergenic",
+        "pELS": "pELS", "dELS": "dELS",
+    }
+    annotation_paths = {
+        key: Path("data/annotations/gencode_v50_basic") / f"{key}.bed"
+        for key in categories if key not in ("pELS", "dELS")
+    }
+    annotation_paths.update({
+        "pELS": Path("data/annotations/encode_v4_pELS.bed"),
+        "dELS": Path("data/annotations/encode_v4_dELS.bed"),
+    })
+    return (
+        annotation_paths,
+        categories,
+        count_hits,
+        merge_intervals,
+        read_intervals,
+    )
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    ## PCA пиков по основной геномной категории
+
+    Для каждого исходного пика берём наибольшее перекрытие с одной строкой BED.
+    Категория присваивается при покрытии от 50% длины пика. При равном покрытии
+    приоритет такой: 5′UTR, 3′UTR, pELS, dELS, промотор, downstream, экзон,
+    интрон, дистальный межгенный участок. PCA рассчитана отдельно для каждого набора.
+    """)
+    return
+
+
+@app.cell
+def classify_peak_context(annotation_paths, metadata, np, read_intervals):
+    from bisect import bisect_left, bisect_right
+    from itertools import accumulate
+
+    context_colors = {
+        "5utr": "#1B9E77", "3utr": "#00A6D6", "pELS": "#E7298A",
+        "dELS": "#A54A86", "promoter": "#D95F02", "downstream": "#A6761D",
+        "exon": "#5B43B4", "intron": "#4477AA", "distal_intergenic": "#879900",
+        "unassigned": "#888888",
+    }
+    def assign_context():
+        best_bp = np.zeros(len(metadata), dtype=np.int64)
+        assignments = np.full(len(metadata), "unassigned", dtype=object)
+        overlaps = {}
+        peak_lengths = (metadata["end"] - metadata["start"]).to_numpy()
+        peak_intervals = list(metadata[["chr", "start", "end"]].itertuples(index=False, name=None))
+        for category in context_colors:
+            if category == "unassigned":
+                continue
+            hits = np.zeros(len(metadata), dtype=bool)
+            raw, _, _ = read_intervals(annotation_paths[category])
+            index = {}
+            for chrom, intervals in raw.items():
+                starts, ends = zip(*sorted(intervals), strict=True)
+                index[chrom] = starts, ends, list(accumulate(ends, max))
+            for row, (chrom, start, end) in enumerate(peak_intervals):
+                if chrom not in index:
+                    continue
+                starts, ends, prefix_ends = index[chrom]
+                first = bisect_right(prefix_ends, start)
+                last = bisect_left(starts, end)
+                hits[row] = first < last
+                overlap = max(
+                    (min(end, ends[i]) - max(start, starts[i]) for i in range(first, last)),
+                    default=0,
+                )
+                if overlap > best_bp[row] and 2 * overlap >= peak_lengths[row]:
+                    best_bp[row] = overlap
+                    assignments[row] = category
+            overlaps[category] = hits
+            del raw, index
+        return assignments, overlaps
+
+    peak_context, context_overlaps = assign_context()
+    return context_colors, context_overlaps, peak_context
+
+
+@app.cell
+def _(embeddings, metadata, peak_context, project_pca):
+    context_projections = {}
+    for context_source in ("dRNH", "S9.6"):
+        source_mask = metadata["source"].eq(context_source).to_numpy(copy=True)
+        source_coords, source_variance = project_pca(embeddings[source_mask])
+        context_projections[context_source] = source_coords, source_variance, peak_context[source_mask]
+    return (context_projections,)
+
+
+@app.cell
+def plot_peak_context(
+    categories,
+    context_colors,
+    context_projections,
+    pca_figure,
+    plot_pca,
+):
+    context_by_source_fig, context_by_source_axes = pca_figure(2)
+    for context_ax, (source_name, (coords, variance, labels)) in zip(
+        context_by_source_axes, context_projections.items(), strict=True
+    ):
+        context_layers = [
+            (coords[labels == category], categories.get(category, "Без класса"), color,
+             0.18 if category == "unassigned" else 0.4)
+            for category, color in reversed(context_colors.items())
+            if (labels == category).any()
+        ]
+        plot_pca(context_ax, context_layers, variance, source_name)
+    context_by_source_fig
+    return
+
+
+@app.cell
+def peak_context_table(
+    categories,
+    context_colors,
+    metadata,
+    np,
+    pd,
+    peak_context,
+):
+    context_counts = pd.crosstab(peak_context, metadata["source"].to_numpy()).reindex(
+        index=list(context_colors), columns=["dRNH", "S9.6"], fill_value=0,
+    )
+    def format_percentages(counts):
+        total = int(counts.sum())
+        units, remainders = np.divmod(counts.to_numpy() * 10_000, total)
+        remaining = 10_000 - int(units.sum())
+        units[np.argsort(-remainders, kind="stable")[:remaining]] += 1
+        return [f"{value / 100:.2f}%" for value in units]
+
+    context_percentages = pd.DataFrame({
+        source: format_percentages(context_counts[source]) for source in context_counts
+    })
+    context_percentages.index = [categories.get(key, "Без класса") for key in context_counts.index]
+    context_percentages.index.name = "Категория"
+    context_percentages.reset_index()
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    highlight_by_any_overlap = True
+
+    rule = (
+        "Выделены пики с пересечением категории от 1 bp. Один пик может "
+        "выделяться в нескольких строках. «Без класса» относится к правилу 50%."
+        if highlight_by_any_overlap
+        else "Выделены пики, отнесённые к категории по правилу 50%."
+    )
+    mo.md(f"### Категории по отдельности\n\n{rule} Остальные пики показаны серым.")
+    return (highlight_by_any_overlap,)
+
+
+@app.cell
+def _(
+    categories,
+    context_colors,
+    context_overlaps,
+    context_projections,
+    highlight_by_any_overlap,
+    metadata,
+    pca_figure,
+    plot_pca,
+):
+    def highlight_peak_context(category):
+        fig, axes = pca_figure(2)
+        label = categories.get(category, "Без класса")
+        color = context_colors[category] if category != "unassigned" else "#333333"
+        for ax, (source, (coords, variance, labels)) in zip(
+            axes, context_projections.items(), strict=True
+        ):
+            highlighted = labels == category
+            if highlight_by_any_overlap and category in context_overlaps:
+                source_mask = metadata["source"].eq(source).to_numpy()
+                highlighted = context_overlaps[category][source_mask]
+            count = int(highlighted.sum())
+            alpha = min(0.90, max(0.25, 30 / max(count, 1) ** 0.5))
+            plot_pca(ax, [
+                (coords[~highlighted], "Остальные", "#AAAAAA", 0.15),
+                (coords[highlighted], label, color, alpha),
+            ], variance, f"{source} · {label}")
+            for marker in ax.get_legend().legend_handles:
+                marker.set_alpha(1)
         return fig
 
-    negative_on_peak_pca = (
-        (negative_embeddings.float() - mean_embedding) @ directions[:, :2]
-    ).numpy()
-    peak_pca_with_negatives = draw_with_negatives(
-        projection[:, :2], negative_on_peak_pca, explained,
-        "DNABERT-2 · негативы на PCA по пикам",
-    )
-    peak_pca_with_negatives
-    return (draw_with_negatives,)
+    return (highlight_peak_context,)
 
 
 @app.cell
-def _(draw_with_negatives, embeddings, negative_embeddings):
-    import torch as _combined_torch
+def _(highlight_peak_context):
+    highlight_peak_context("5utr")
+    return
 
-    combined = _combined_torch.cat((embeddings.float(), negative_embeddings.float()))
-    centered_combined = combined - combined.mean(dim=0)
-    with _combined_torch.random.fork_rng(devices=[]):
-        _combined_torch.manual_seed(2026)
-        _, combined_singular_values, combined_directions = _combined_torch.pca_lowrank(
-            centered_combined, q=8, center=False, niter=5
-        )
-    combined_xy = (centered_combined @ combined_directions[:, :2]).numpy()
-    combined_explained = (
-        combined_singular_values[:2].square() / centered_combined.square().sum()
-    ).tolist()
-    combined_pca_plot = draw_with_negatives(
-        combined_xy[:len(embeddings)], combined_xy[len(embeddings):],
-        combined_explained, "DNABERT-2 · PCA по пикам и негативам",
-    )
-    combined_pca_plot
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("3utr")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("pELS")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("dELS")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("promoter")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("downstream")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("exon")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("intron")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("distal_intergenic")
+    return
+
+
+@app.cell
+def _(highlight_peak_context):
+    highlight_peak_context("unassigned")
     return
 
 
@@ -331,15 +671,17 @@ def _(mo):
 
 
 @app.cell
-def _(metadata, mo):
-    from collections import defaultdict
-    from html import escape
-    from pathlib import Path
-    import sys as _sys
-
-    _sys.path.insert(0, str(Path("scripts").resolve()))
-    from interval_overlap import count_hits, merge_intervals, read_intervals
-
+def _(
+    annotation_paths,
+    categories,
+    count_hits,
+    defaultdict,
+    escape,
+    merge_intervals,
+    metadata,
+    mo,
+    read_intervals,
+):
     selections = {
         "S9.6 shared": metadata[(metadata["source"] == "S9.6") & (metadata["group"] == "shared")],
         "dRNH shared": metadata[(metadata["source"] == "dRNH") & (metadata["group"] == "shared")],
@@ -353,20 +695,6 @@ def _(metadata, mo):
             intervals[chrom].append((int(start), int(end)))
         queries[label] = intervals
 
-    categories = {
-        "promoter": "Promoter", "5utr": "5′UTR", "exon": "Exon",
-        "intron": "Intron", "3utr": "3′UTR", "downstream": "Downstream",
-        "distal_intergenic": "Distal intergenic",
-        "pELS": "pELS", "dELS": "dELS",
-    }
-    annotation_paths = {
-        key: Path("data/annotations/gencode_v50_basic") / f"{key}.bed"
-        for key in categories if key not in ("pELS", "dELS")
-    }
-    annotation_paths.update({
-        "pELS": Path("data/annotations/encode_v4_pELS.bed"),
-        "dELS": Path("data/annotations/encode_v4_dELS.bed"),
-    })
     headers = list(selections)
     group_sizes = " · ".join(
         f"{escape(label)}: n={len(table):,}" for label, table in selections.items()

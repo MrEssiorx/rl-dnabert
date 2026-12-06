@@ -29,3 +29,8 @@ torch = { index = "pytorch-cu126" }
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
+
+[dependency-groups]
+pdf = [
+    "nbconvert[webpdf]>=7.17.2",
+]

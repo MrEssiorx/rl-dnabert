@@ -1,0 +1,38 @@
+[data]
+chrom = "chr14"
+fasta = "data/hg38.fa"
+peaks = "data/rlregions_dRNH.narrowPeak"
+
+[window]
+input_bp = 2048
+center_bp = 1024
+
+[split]
+n_folds = 5
+bins_per_fold = 4
+negative_ratio = 2
+seed = 42
+
+[model]
+revision = "7bce263b15377fc15361f52cfab88f8b586abda0"
+directory = "data/models/DNABERT-2-117M/7bce263b15377fc15361f52cfab88f8b586abda0"
+
+[training]
+device = "cuda"
+seed = 42
+epochs = 10
+micro_batch_size = 8
+accumulation_steps = 3
+evaluation_batch_size = 16
+encoder_lr = 1e-5
+head_lr = 1e-4
+weight_decay = 0.01
+adam_betas = [0.9, 0.999]
+adam_eps = 1e-8
+max_gradient_norm = 1.0
+pct_start = 0.30
+div_factor = 25
+final_div_factor = 10000
+
+[output]
+directory = "artifacts/segmentation/drnh_chr14"
