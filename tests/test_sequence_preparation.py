@@ -6,9 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from rloops_llm_research.cutting import crop_around_summit
-from rloops_llm_research.model_inputs import SequenceDataset, TokenizerCollator
-from rloops_llm_research.peaks import prepare_peak_table
+from rloops_llm_research.embeddings.extraction import SequenceDataset, TokenizerCollator
+from rloops_llm_research.embeddings.windows import crop_around_summit, prepare_peak_table
 from rloops_llm_research.sequences import IndexedFasta, attach_fasta
 
 
@@ -59,7 +58,7 @@ class PreparationTests(unittest.TestCase):
 
             batch = TokenizerCollator(FakeTokenizer())([dataset[0]])
             self.assertEqual(batch["peak_ids"], ["S9.6:1"])
-            self.assertEqual(batch["groups"], ["shared"])
+            self.assertEqual(examples["group"].tolist(), ["shared"])
             self.assertEqual(batch["model_inputs"], {"sequences": ["GTTG"]})
 
 

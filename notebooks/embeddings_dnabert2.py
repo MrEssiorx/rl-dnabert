@@ -11,16 +11,13 @@ def _():
     import pandas as pd
     import torch
     import matplotlib.pyplot as plt
-    from pathlib import Path
-    import sys
-    from collections import defaultdict
     from html import escape
 
-    from rloops_llm_research.peaks import NARROWPEAK_COLUMNS, prepare_peak_table
-    from rloops_llm_research.cutting import crop_around_summit
-    from rloops_llm_research.sequences import attach_fasta
-    from rloops_llm_research.model_inputs import SequenceDataset
-    from rloops_llm_research.dnabert2_embeddings import OUTPUT_PATH, load_embeddings
+    from rloops_llm_research.embeddings.background import BACKGROUND_COUNT
+    from rloops_llm_research.embeddings.extraction import (
+        ANNOTATION_EMBEDDINGS, BACKGROUND_EMBEDDINGS, PEAK_EMBEDDINGS, load_embeddings,
+    )
+    from rloops_llm_research.embeddings.windows import EMBEDDING_ANNOTATIONS, peak_windows, select_windows
 
     pca_seed = 2026
 
@@ -29,22 +26,20 @@ def _():
         return torch.pca_lowrank(centered, q=8, center=False, niter=5)
 
     return (
-        NARROWPEAK_COLUMNS,
-        OUTPUT_PATH,
-        Path,
-        SequenceDataset,
-        attach_fasta,
-        crop_around_summit,
-        defaultdict,
+        ANNOTATION_EMBEDDINGS,
+        BACKGROUND_COUNT,
+        BACKGROUND_EMBEDDINGS,
+        EMBEDDING_ANNOTATIONS,
+        PEAK_EMBEDDINGS,
         escape,
         fit_pca,
         load_embeddings,
         mo,
         np,
         pd,
+        peak_windows,
         plt,
-        prepare_peak_table,
-        sys,
+        select_windows,
         torch,
     )
 
@@ -64,58 +59,49 @@ def _(mo):
 
 
 @app.cell
-def _(NARROWPEAK_COLUMNS, pd):
-    s96_raw = pd.read_csv(
-        "data/rlregions_S96.narrowPeak", sep="\t", header=None, names=NARROWPEAK_COLUMNS
-    )
-    drnh_raw = pd.read_csv(
-        "data/rlregions_dRNH.narrowPeak", sep="\t", header=None, names=NARROWPEAK_COLUMNS
-    )
-    return drnh_raw, s96_raw
-
-
-@app.cell
-def _(drnh_raw, prepare_peak_table, s96_raw):
-    peaks = prepare_peak_table(s96_raw, drnh_raw, shared_threshold=0.25)
-    return (peaks,)
-
-
-@app.cell
-def _(pd, peaks):
-    group_counts = pd.crosstab(peaks["group"], peaks["source"])
-    group_counts
-    return
-
-
-@app.cell
-def _(crop_around_summit, peaks):
-    windows = crop_around_summit(peaks, max_bp=2560)
+def _(peak_windows):
+    windows = peak_windows()
     return (windows,)
 
 
 @app.cell
-def _(attach_fasta, windows):
-    examples = attach_fasta(windows, "data/hg38.fa")
-    assert examples["sequence"].str.len().eq(examples["window_length"]).all()
-    return (examples,)
-
-
-@app.cell
-def _(examples):
-    lengths = examples.groupby("source")["window_length"].agg(["count", "min", "median", "max"])
-    return (lengths,)
-
-
-@app.cell
-def _(lengths):
-    lengths
+def _(pd, windows):
+    pd.crosstab(windows["group"], windows["source"])
     return
 
 
 @app.cell
-def _(SequenceDataset, examples):
-    dataset = SequenceDataset(examples)
-    assert len(dataset) == len(examples)
+def _(windows):
+    windows.groupby("source")["window_length"].agg(["count", "min", "median", "max"])
+    return
+
+
+@app.cell
+def _(EMBEDDING_ANNOTATIONS, mo):
+    _options = {
+        "Пики S9.6 и dRNH": "peaks", "Фоновые окна": "background",
+        **{name: name for name in EMBEDDING_ANNOTATIONS},
+    }
+    window_form = mo.ui.dropdown(_options, value="Пики S9.6 и dRNH", label="Выборка").form(
+        submit_button_label="Подготовить окна",
+    )
+    mo.vstack([mo.md("## Таблица окон для инференса"), window_form])
+    return (window_form,)
+
+
+@app.cell
+def _(mo, select_windows, window_form, windows):
+    mo.stop(window_form.value is None)
+    _selection = window_form.value
+    _table = windows if _selection == "peaks" else select_windows(_selection)
+    _filename = f"{_selection}.csv"
+    mo.vstack([
+        mo.md(f"Подготовлено **{len(_table):,}** окон. "
+              "CSV можно передать в `scripts/embeddings.py extract --windows`."),
+        mo.ui.table(_table.head(8), selection=None),
+        mo.download(lambda: _table.to_csv(index=False).encode(), filename=_filename,
+                    mimetype="text/csv", label="Скачать CSV"),
+    ])
     return
 
 
@@ -130,13 +116,13 @@ def _(mo):
 
 
 @app.cell
-def _(OUTPUT_PATH, examples, load_embeddings, mo):
+def _(PEAK_EMBEDDINGS, load_embeddings, mo, windows):
 
-    mo.stop(not OUTPUT_PATH.exists(),
+    mo.stop(not PEAK_EMBEDDINGS.exists(),
             mo.md("Эмбеддинги ещё не сохранены. После кластерного прогона откройте notebook снова."))
     embeddings, metadata = load_embeddings()
-    expected = examples.drop(columns="sequence").reset_index(drop=True)
-    check_columns = ["peak_id", "source", "group", "chr", "window_start", "window_end"]
+    expected = windows.reset_index(drop=True)
+    check_columns = ["peak_id", "source", "group", "chrom", "window_start", "window_end"]
     if not metadata[check_columns].equals(expected[check_columns]):
         raise ValueError("Сохранённые метаданные не совпадают с текущей подготовкой пиков")
     mo.md(f"Пики: **{len(metadata):,}**, размерность: **{embeddings.shape[1]}**.")
@@ -259,13 +245,13 @@ def _(mo):
 
 
 @app.cell
-def _(Path, load_embeddings, mo):
-    negative_path = Path("artifacts/dnabert2_negative_embeddings.pt")
+def _(BACKGROUND_COUNT, BACKGROUND_EMBEDDINGS, load_embeddings, mo):
+    negative_path = BACKGROUND_EMBEDDINGS
     mo.stop(not negative_path.exists(), mo.md(
         "Эмбеддинги негативов ещё не сохранены; графики появятся после кластерного запуска."
     ))
     negative_embeddings, negative_metadata = load_embeddings(negative_path)
-    if len(negative_metadata) != 71056 or not negative_metadata["source"].eq("negative").all():
+    if len(negative_metadata) != BACKGROUND_COUNT or not negative_metadata["source"].eq("negative").all():
         raise ValueError("Unexpected negative embeddings metadata")
     mo.md(f"Загружено **{len(negative_metadata):,}** негативов.")
     return (negative_embeddings,)
@@ -328,7 +314,7 @@ def _(mo):
 
 @app.cell
 def _(
-    Path,
+    ANNOTATION_EMBEDDINGS,
     embeddings,
     load_embeddings,
     mo,
@@ -338,7 +324,7 @@ def _(
     project_pca,
 ):
     def plot_annotations(ax, annotations, title, *, max_points, alpha):
-        directory = Path("artifacts/annotation_embeddings")
+        directory = ANNOTATION_EMBEDDINGS
         missing = [key for key, _, _ in annotations if not (directory / f"{key}.pt").is_file()]
         mo.stop(bool(missing), mo.md(f"Нет файлов эмбеддингов: {', '.join(missing)}."))
         batches = [embeddings]
@@ -399,9 +385,9 @@ def plot_genomic_context(pca_figure, plot_annotations):
 
 
 @app.cell
-def _(Path, sys):
-    sys.path.insert(0, str(Path("scripts").resolve()))
-    from interval_overlap import count_hits, merge_intervals, read_intervals
+def _():
+    from rloops_llm_research.data.sources import ANNOTATION_PATHS
+    from rloops_llm_research.intervals import CANONICAL_CHROMOSOMES, max_overlap_bp, read_bed
 
     categories = {
         "promoter": "Promoter", "5utr": "5′UTR", "exon": "Exon",
@@ -409,21 +395,7 @@ def _(Path, sys):
         "distal_intergenic": "Distal intergenic",
         "pELS": "pELS", "dELS": "dELS",
     }
-    annotation_paths = {
-        key: Path("data/annotations/gencode_v50_basic") / f"{key}.bed"
-        for key in categories if key not in ("pELS", "dELS")
-    }
-    annotation_paths.update({
-        "pELS": Path("data/annotations/encode_v4_pELS.bed"),
-        "dELS": Path("data/annotations/encode_v4_dELS.bed"),
-    })
-    return (
-        annotation_paths,
-        categories,
-        count_hits,
-        merge_intervals,
-        read_intervals,
-    )
+    return ANNOTATION_PATHS, CANONICAL_CHROMOSOMES, categories, max_overlap_bp, read_bed
 
 
 @app.cell(hide_code=True)
@@ -440,10 +412,7 @@ def _(mo):
 
 
 @app.cell
-def classify_peak_context(annotation_paths, metadata, np, read_intervals):
-    from bisect import bisect_left, bisect_right
-    from itertools import accumulate
-
+def classify_peak_context(ANNOTATION_PATHS, CANONICAL_CHROMOSOMES, max_overlap_bp, metadata, np, read_bed):
     context_colors = {
         "5utr": "#1B9E77", "3utr": "#00A6D6", "pELS": "#E7298A",
         "dELS": "#A54A86", "promoter": "#D95F02", "downstream": "#A6761D",
@@ -455,32 +424,15 @@ def classify_peak_context(annotation_paths, metadata, np, read_intervals):
         assignments = np.full(len(metadata), "unassigned", dtype=object)
         overlaps = {}
         peak_lengths = (metadata["end"] - metadata["start"]).to_numpy()
-        peak_intervals = list(metadata[["chr", "start", "end"]].itertuples(index=False, name=None))
         for category in context_colors:
             if category == "unassigned":
                 continue
-            hits = np.zeros(len(metadata), dtype=bool)
-            raw, _, _ = read_intervals(annotation_paths[category])
-            index = {}
-            for chrom, intervals in raw.items():
-                starts, ends = zip(*sorted(intervals), strict=True)
-                index[chrom] = starts, ends, list(accumulate(ends, max))
-            for row, (chrom, start, end) in enumerate(peak_intervals):
-                if chrom not in index:
-                    continue
-                starts, ends, prefix_ends = index[chrom]
-                first = bisect_right(prefix_ends, start)
-                last = bisect_left(starts, end)
-                hits[row] = first < last
-                overlap = max(
-                    (min(end, ends[i]) - max(start, starts[i]) for i in range(first, last)),
-                    default=0,
-                )
-                if overlap > best_bp[row] and 2 * overlap >= peak_lengths[row]:
-                    best_bp[row] = overlap
-                    assignments[row] = category
-            overlaps[category] = hits
-            del raw, index
+            annotation = read_bed(ANNOTATION_PATHS[category], chromosomes=CANONICAL_CHROMOSOMES)
+            maximum = max_overlap_bp(metadata, annotation)
+            better = (maximum > best_bp) & (2 * maximum >= peak_lengths)
+            best_bp[better] = maximum[better]
+            assignments[better] = category
+            overlaps[category] = maximum > 0
         return assignments, overlaps
 
     peak_context, context_overlaps = assign_context()
@@ -671,41 +623,22 @@ def _(mo):
 
 
 @app.cell
-def _(
-    annotation_paths,
-    categories,
-    count_hits,
-    defaultdict,
-    escape,
-    merge_intervals,
-    metadata,
-    mo,
-    read_intervals,
-):
+def _(categories, context_overlaps, escape, metadata, mo):
     selections = {
         "S9.6 shared": metadata[(metadata["source"] == "S9.6") & (metadata["group"] == "shared")],
         "dRNH shared": metadata[(metadata["source"] == "dRNH") & (metadata["group"] == "shared")],
         "S9.6 only": metadata[metadata["group"] == "S9.6_only"],
         "dRNH only": metadata[metadata["group"] == "dRNH_only"],
     }
-    queries = {}
-    for label, table in selections.items():
-        intervals = defaultdict(list)
-        for chrom, start, end in table[["chr", "start", "end"]].itertuples(index=False, name=None):
-            intervals[chrom].append((int(start), int(end)))
-        queries[label] = intervals
-
     headers = list(selections)
     group_sizes = " · ".join(
         f"{escape(label)}: n={len(table):,}" for label, table in selections.items()
     )
     rows = []
     for key, label in categories.items():
-        raw, _, _ = read_intervals(annotation_paths[key])
-        annotation = {chrom: merge_intervals(rows) for chrom, rows in raw.items()}
         percentages = [
-            f"{100 * count_hits(queries[name], annotation) / len(selections[name]):.2f}%"
-            for name in selections
+            f"{100 * context_overlaps[key][metadata.index.isin(table.index)].mean():.2f}%"
+            for table in selections.values()
         ]
         rows.append((label, percentages))
     cell_style = "padding: 7px 10px; border-bottom: 1px solid #aaa5; white-space: nowrap;"

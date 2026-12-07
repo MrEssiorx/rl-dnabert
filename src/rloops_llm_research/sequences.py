@@ -48,14 +48,15 @@ class IndexedFasta:
 
 def attach_fasta(windows: pd.DataFrame, fasta_path: str | Path) -> pd.DataFrame:
     """Add a ``sequence`` column without discarding any window metadata."""
-    required = {"chr", "window_start", "window_end"}
+    windows = windows.rename(columns={"chr": "chrom"})
+    required = {"chrom", "window_start", "window_end"}
     missing = required - set(windows.columns)
     if missing:
         raise ValueError(f"missing columns {sorted(missing)}")
     result = windows.copy()
     with IndexedFasta(fasta_path) as fasta:
         result["sequence"] = [
-            fasta.fetch(str(row.chr), int(row.window_start), int(row.window_end))
+            fasta.fetch(str(row.chrom), int(row.window_start), int(row.window_end))
             for row in result.itertuples(index=False)
         ]
     return result
