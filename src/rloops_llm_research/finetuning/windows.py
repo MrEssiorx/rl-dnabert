@@ -5,34 +5,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..intervals import CANONICAL_CHROMOSOMES, coverage_at, merge_intervals, read_bed
 from ..sequences import IndexedFasta
-
-CANONICAL_CHROMOSOMES = {f"chr{chrom}" for chrom in [*range(1, 23), "X", "Y"]}
 
 
 def read_peaks(path: str | Path, chrom: str) -> pd.DataFrame:
     if chrom not in CANONICAL_CHROMOSOMES:
         raise ValueError(f"Expected a canonical nuclear chromosome, got {chrom}")
-    peaks = pd.read_csv(
-        path, sep="\t", header=None, usecols=[0, 1, 2], names=["chrom", "start", "end"],
-        dtype={"chrom": str, "start": np.int64, "end": np.int64},
-    )
+    peaks = read_bed(path)
     return peaks.loc[peaks.chrom == chrom].sort_values("start", kind="stable").reset_index(drop=True)
-
-
-def _coverage_at(edges: np.ndarray, intervals: np.ndarray) -> np.ndarray:
-    if len(intervals) == 0:
-        return np.zeros_like(edges)
-    starts, ends = intervals.T
-    # Sort by start upstream, then merge overlapping intervals before summing coverage.
-    max_ends = np.maximum.accumulate(ends)
-    begins = np.r_[0, np.flatnonzero(starts[1:] > max_ends[:-1]) + 1]
-    starts, ends = starts[begins], max_ends[np.r_[begins[1:] - 1, len(ends) - 1]]
-    covered = np.zeros_like(edges)
-    for sign, points in [(1, starts), (-1, ends)]:
-        count = np.searchsorted(points, edges)
-        covered += sign * (edges * count - np.r_[0, points.cumsum()][count])
-    return covered
 
 
 def make_windows(
@@ -51,7 +32,7 @@ def make_windows(
         raise ValueError("The input must have a positive center and equal integer flanks")
 
     size = fasta.index[chrom][0]
-    intervals = peaks.loc[peaks.chrom == chrom, ["start", "end"]].sort_values("start").to_numpy()
+    intervals = peaks.loc[peaks.chrom == chrom, ["start", "end"]].to_numpy()
     if len(intervals) and (
         (intervals[:, 0] < 0).any() or (intervals[:, 1] > size).any()
         or (intervals[:, 0] >= intervals[:, 1]).any()
@@ -89,6 +70,6 @@ def make_windows(
         "center_start": centers,
         "center_end": centers + center_bp,
         "valid_sequence": valid,
-        "positive_bp": np.diff(_coverage_at(edges, intervals)),
+        "positive_bp": np.diff(coverage_at(edges, merge_intervals(intervals))),
         "gc_bp": gc_bp,
     })

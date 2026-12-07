@@ -1,19 +1,17 @@
 """Pinned configuration and provenance of a segmentation experiment."""
 
 from contextlib import contextmanager
-from hashlib import file_digest
 from pathlib import Path
 import fcntl
 import json
 import os
 import subprocess
-import tempfile
 import tomllib
 
+from ..dnabert2 import REVISION
+from ..files import atomic_path, sha256
 
 DEFAULT_CONFIG = Path("configs/drnh_chr14.toml")
-REVISION = "7bce263b15377fc15361f52cfab88f8b586abda0"
-WEIGHTS_SHA256 = "7ff39ec77a484dd01070a41bfd6e95cdd7247bec80fe357ab43a4be33687aeba"
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -23,11 +21,6 @@ def load_config(path: Path) -> tuple[bytes, dict, Path]:
     if config["model"]["revision"] != REVISION:
         raise ValueError(f"Configuration must pin DNABERT-2 revision {REVISION}")
     return contents, config, Path(config["output"]["directory"])
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
 
 
 def input_hashes(data: dict) -> dict:
@@ -52,25 +45,14 @@ def code_version() -> dict:
             str(path.relative_to(ROOT)): sha256(path)
             for path in sorted([
                 *Path(__file__).parent.glob("*.py"),
-                *(ROOT / "scripts").glob("*_segmentation.py"),
-                ROOT / "src/rloops_llm_research/sequences.py",
+                ROOT / "scripts/finetuning.py",
+                *(Path(__file__).resolve().parents[1] / name for name in
+                  ("dnabert2.py", "files.py", "intervals.py", "sequences.py")),
                 ROOT / "pyproject.toml",
                 ROOT / "uv.lock",
             ])
         },
     }
-
-
-@contextmanager
-def atomic_path(path: Path):
-    """Publish a file only after its contents have been written successfully."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
-        temp = Path(stream.name)
-    try:
-        yield temp
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 @contextmanager

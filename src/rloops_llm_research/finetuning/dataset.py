@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerFast
 
+from ..intervals import interval_mask, merge_intervals
 from ..sequences import IndexedFasta
 
 
@@ -39,14 +40,17 @@ class WindowDataset(Dataset[WindowExample]):
         self.fasta_path = Path(fasta_path)
         self._fasta: IndexedFasta | None = None
         self._fasta_pid: int | None = None
-        self._peaks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._peaks: dict[str, np.ndarray] = {}
         for chrom, intervals in peaks.loc[:, list(PEAK_COLUMNS)].groupby("chrom"):
-            sorted_intervals = intervals.sort_values("start")
-            starts = np.array([index(start) for start in sorted_intervals["start"]], dtype=np.int64)
-            ends = np.array([index(end) for end in sorted_intervals["end"]], dtype=np.int64)
+            coordinates = np.array(
+                [(index(start), index(end)) for start, end in intervals[["start", "end"]]
+                 .itertuples(index=False, name=None)],
+                dtype=np.int64,
+            )
+            starts, ends = coordinates.T
             if np.any((starts < 0) | (ends <= starts)):
                 raise ValueError(f"{chrom}: invalid peak coordinates")
-            self._peaks[chrom] = (starts, np.maximum.accumulate(ends))
+            self._peaks[chrom] = merge_intervals(coordinates)
 
     def __len__(self) -> int:
         return len(self.windows)
@@ -77,14 +81,11 @@ class WindowDataset(Dataset[WindowExample]):
         if set(sequence) - {"A", "C", "G", "T"}:
             raise ValueError(f"{location}: FASTA input contains bases outside ACGT")
 
-        labels = np.zeros(center_end - center_start, dtype=np.float32)
-        if chrom in self._peaks:
-            starts, cumulative_ends = self._peaks[chrom]
-            first = np.searchsorted(cumulative_ends, center_start, side="right")
-            stop = np.searchsorted(starts, center_end, side="left")
-            # Prefix maxima give sorted right edges without changing the union.
-            for left, right in zip(starts[first:stop], cumulative_ends[first:stop], strict=True):
-                labels[max(left - center_start, 0) : min(right, center_end) - center_start] = 1
+        merged = self._peaks.get(chrom)
+        if merged is None:
+            labels = np.zeros(center_end - center_start, dtype=np.float32)
+        else:
+            labels = interval_mask(merged, center_start, center_end)
         observed_positive_bp = int(labels.sum())
         if observed_positive_bp != positive_bp:
             raise ValueError(

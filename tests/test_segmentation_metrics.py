@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from rloops_llm_research.segmentation.metrics import (
+from rloops_llm_research.finetuning.evaluation import (
     average_precision,
     binary_metrics,
     fit_gc_baseline,

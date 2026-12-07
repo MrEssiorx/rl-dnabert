@@ -6,9 +6,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from rloops_llm_research.segmentation.dataset import SegmentationCollator, WindowDataset, WindowExample
-from rloops_llm_research.segmentation.splits import assign_folds, fold_roles
-from rloops_llm_research.segmentation.windows import make_windows
+from rloops_llm_research.finetuning.dataset import SegmentationCollator, WindowDataset, WindowExample
+from rloops_llm_research.finetuning.splits import assign_folds, fold_roles
+from rloops_llm_research.finetuning.windows import make_windows
 from rloops_llm_research.sequences import IndexedFasta
 
 

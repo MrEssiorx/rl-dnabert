@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from ..intervals import overlap_bounds
+
 
 def peak_bin_edges(
     center_starts: np.ndarray,
@@ -18,8 +20,7 @@ def peak_bin_edges(
     """Partition full-grid centers by the first eligible center intersecting each peak."""
     if window_count < n_bins:
         raise ValueError(f"Only {window_count} windows for {n_bins} bins")
-    left = np.searchsorted(center_ends, peaks.start, side="right")
-    right = np.searchsorted(center_starts, peaks.end, side="left")
+    left, right = overlap_bounds(center_starts, center_ends, peaks.start, peaks.end)
     first_windows = np.sort((center_starts[left[left < right]] - first_center) // step)
     if len(first_windows) < n_bins:
         raise ValueError(f"Only {len(first_windows)} peaks intersect eligible centers for {n_bins} bins")
@@ -94,11 +95,8 @@ def assign_folds(
     crossing = retained_folds[:-1] != retained_folds[1:]
     if np.any(input_starts[1:][crossing] - input_ends[:-1][crossing] < step):
         raise ValueError("The gap between different folds is shorter than one stride")
-    for peak, a, b in zip(
-        peaks.itertuples(index=False),
-        np.searchsorted(input_ends, peaks.start, side="right"),
-        np.searchsorted(input_starts, peaks.end, side="left"),
-    ):
+    left, right = overlap_bounds(input_starts, input_ends, peaks.start, peaks.end)
+    for peak, a, b in zip(peaks.itertuples(index=False), left, right, strict=True):
         if len(set(retained_folds[a:b])) > 1:
             raise ValueError(f"{peak.chrom}:{peak.start}-{peak.end} intersects inputs of multiple folds")
 

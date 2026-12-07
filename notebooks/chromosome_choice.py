@@ -15,21 +15,29 @@ def _():
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _():
+    # Historical settings of this comparison, including the chr14 pilot.
+    scan_window = {"input_bp": 2048, "center_bp": 1024}
+    scan_split = {"n_folds": 5, "bins_per_fold": 4, "negative_ratio": 2, "seed": 42}
+    return scan_split, scan_window
+
+
+@app.cell
+def _(mo, scan_split, scan_window):
+    mo.md(f"""
     # Выбор хромосомы для дообучения на dRNH
 
     Сколько примеров даёт каждая хромосома при отношении позитивных окон
-    к негативным 1:2? Сравниваем до разбиения на выборки.
+    к негативным 1:{scan_split["negative_ratio"]}? Сравниваем до разбиения на выборки.
 
     Входные файлы — [hg38 UCSC](https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz)
     (распакованный FASTA с индексом samtools faidx) и
     [консенсус RLBase](https://rlbase-data.s3.amazonaws.com/misc/rlregions_dRNH.narrowPeak).
     Координаты отсчитываем от нуля, правую границу исключаем.
 
-    Для расчёта берём полные входы длиной 2048 с начала хромосомы через
-    1024 bp. Исключаем входы с N, blacklist не применяем.
-    Метка окна зависит только от центральных 1024 bp.
+    Для расчёта берём полные входы длиной {scan_window["input_bp"]} bp с начала хромосомы через
+    {scan_window["center_bp"]} bp. Исключаем входы с N, blacklist не применяем.
+    Метка окна зависит только от центральных {scan_window["center_bp"]} bp.
     Пять равных по координатам частей нужны, чтобы увидеть локальную
     неоднородность. Это ещё не разбиение для обучения.
     """)
@@ -37,25 +45,25 @@ def _(mo):
 
 
 @app.cell
-def _(pd):
-    chroms = [f"chr{i}" for i in [*range(1, 23), "X", "Y"]]
-    peaks = pd.read_table(
-        "data/rlregions_dRNH.narrowPeak", header=None, usecols=[0, 1, 2],
-        names=["chrom", "start", "end"],
-    )
-    return chroms, peaks
+def _():
+    from rloops_llm_research.data.sources import REFERENCE, RLBASE_PEAKS
+    from rloops_llm_research.intervals import CANONICAL_CHROMOSOMES, overlap_bounds, read_bed
+
+    chroms = CANONICAL_CHROMOSOMES
+    peaks = read_bed(RLBASE_PEAKS["dRNH"], chromosomes=chroms)
+    return REFERENCE, chroms, overlap_bounds, peaks
 
 
 @app.cell
 def _():
     from rloops_llm_research.sequences import IndexedFasta
-    from rloops_llm_research.segmentation.windows import make_windows
-    from rloops_llm_research.segmentation.splits import assign_folds, balance_bins, peak_bin_edges
+    from rloops_llm_research.finetuning.windows import make_windows
+    from rloops_llm_research.finetuning.splits import assign_folds, balance_bins, peak_bin_edges
     return IndexedFasta, assign_folds, balance_bins, make_windows, peak_bin_edges
 
 
 @app.cell
-def _(np, peak_bin_edges):
+def _(np, overlap_bounds, peak_bin_edges, scan_window):
     def count_windows(windows, size, intervals, *, n_bins=None):
         valid = windows.loc[windows.valid_sequence]
         starts = valid.center_start.to_numpy()
@@ -73,13 +81,13 @@ def _(np, peak_bin_edges):
         if n_bins is None:
             return summary, None, None
 
-        first = np.searchsorted(ends, intervals.start, side="right")
-        stop = np.searchsorted(starts, intervals.end, side="left")
+        first, stop = overlap_bounds(starts, ends, intervals.start, intervals.end)
         boundaries = {
             "по координатам": (np.arange(n_bins + 1) * size + n_bins - 1) // n_bins,
             "по пикам": peak_bin_edges(
                 starts, ends, intervals, size, n_bins,
-                first_center=int(windows.center_start.iloc[0]), window_count=len(windows), step=1024,
+                first_center=int(windows.center_start.iloc[0]), window_count=len(windows),
+                step=scan_window["center_bp"],
             ),
         }
         bin_counts, peak_ids = {}, {}
@@ -102,19 +110,24 @@ def _(np, peak_bin_edges):
 
 
 @app.cell
-def _(IndexedFasta, assign_folds, chroms, count_windows, make_windows, pd, peaks):
+def _(IndexedFasta, REFERENCE, assign_folds, chroms, count_windows, make_windows, pd, peaks, scan_split, scan_window):
     bin_chroms = ("chr10", "chr14")
     _summaries = {}
     _bin_rows = []
     _peak_bin_rows = []
     bin_peak_ids = {}
-    with IndexedFasta("data/hg38.fa") as _fa:
+    _n_bins = scan_split["n_folds"] * scan_split["bins_per_fold"]
+    _center_bp = scan_window["center_bp"]
+    _negative_ratio = scan_split["negative_ratio"]
+    with IndexedFasta(REFERENCE) as _fa:
         for _chrom in chroms:
             _peaks = peaks.loc[peaks.chrom == _chrom]
             _size = _fa.index[_chrom][0]
-            _windows = make_windows(_fa, _chrom, _peaks, strict_acgt=(_chrom == "chr14"))
+            _windows = make_windows(
+                _fa, _chrom, _peaks, strict_acgt=(_chrom == "chr14"), **scan_window,
+            )
             _summary, _bins, _peak_ids = count_windows(
-                _windows, _size, _peaks, n_bins=20 if _chrom in bin_chroms else None,
+                _windows, _size, _peaks, n_bins=_n_bins if _chrom in bin_chroms else None,
             )
             _summaries[_chrom] = _summary
             if _bins is not None:
@@ -122,18 +135,18 @@ def _(IndexedFasta, assign_folds, chroms, count_windows, make_windows, pd, peaks
                 _peak_bin_rows.append(pd.DataFrame(dict(chrom=_chrom, **_bins["по пикам"])))
                 bin_peak_ids[_chrom] = _peak_ids
             if _chrom == "chr14":
-                pilot_windows, _ = assign_folds(_windows, _peaks, _size)
+                pilot_windows, _ = assign_folds(_windows, _peaks, _size, **scan_split)
     counts = pd.DataFrame.from_dict(_summaries, orient="index").rename_axis("chrom")
     counts["neg"] = counts.valid - counts.pos
-    counts["sample"] = 3*counts.pos
-    counts["enough"] = counts.neg >= 2*counts.pos
-    counts["natural_pct"] = 100*counts.pos_bp/(1024*counts.valid)
-    counts["sample_pct"] = 100*counts.pos_bp/(1024*counts["sample"].where(counts.enough))
-    genome_pct = 100 * counts.pos_bp.sum() / (1024 * counts.valid.sum())
+    counts["sample"] = (1 + _negative_ratio) * counts.pos
+    counts["enough"] = counts.neg >= _negative_ratio * counts.pos
+    counts["natural_pct"] = 100*counts.pos_bp/(_center_bp*counts.valid)
+    counts["sample_pct"] = 100*counts.pos_bp/(_center_bp*counts["sample"].where(counts.enough))
+    genome_pct = 100 * counts.pos_bp.sum() / (_center_bp * counts.valid.sum())
     bins_table = pd.concat(_bin_rows, ignore_index=True)
     peak_bins_table = pd.concat(_peak_bin_rows, ignore_index=True)
     five_table = (
-        bins_table.assign(bin=(bins_table.bin - 1) // 4 + 1)
+        bins_table.assign(bin=(bins_table.bin - 1) // scan_split["bins_per_fold"] + 1)
         .groupby(["chrom", "bin"], as_index=False)
         .agg(start=("start", "min"), end=("end", "max"), valid=("valid", "sum"),
              pos=("pos", "sum"), pos_bp=("pos_bp", "sum"))
@@ -143,7 +156,7 @@ def _(IndexedFasta, assign_folds, chroms, count_windows, make_windows, pd, peaks
         _totals = _table.groupby("chrom")[_metrics].sum().loc[list(bin_chroms)]
         pd.testing.assert_frame_equal(_totals, counts.loc[list(bin_chroms), _metrics])
         _table["natural_pct"] = (
-            100 * _table.pos_bp / (1024 * _table.valid.where(_table.valid > 0))
+            100 * _table.pos_bp / (_center_bp * _table.valid.where(_table.valid > 0))
         )
     return bin_chroms, bin_peak_ids, bins_table, counts, five_table, genome_pct, peak_bins_table, pilot_windows
 
@@ -300,12 +313,12 @@ def _(bin_chroms, bins_table, five_table, genome_pct, mo, plot_bins):
 
 
 @app.cell
-def _(balance_bins, bin_peak_ids, bins_table, mo, np, pd, peak_bins_table):
+def _(balance_bins, bin_peak_ids, bins_table, mo, np, pd, peak_bins_table, scan_split, scan_window):
     def _coordinate_folds(bins):
-        totals = np.zeros((5, 2), dtype=int)
+        totals = np.zeros((scan_split["n_folds"], 2), dtype=int)
         labels = np.empty(len(bins), dtype=int)
         for row in bins.sort_values(["pos", "bin"], ascending=[False, True]).itertuples():
-            f = min(range(5), key=lambda i: tuple(totals[i]))
+            f = min(range(scan_split["n_folds"]), key=lambda i: tuple(totals[i]))
             totals[f] += (row.pos, row.valid)
             labels[row.bin - 1] = f + 1
         return labels
@@ -315,7 +328,7 @@ def _(balance_bins, bin_peak_ids, bins_table, mo, np, pd, peak_bins_table):
         for _chrom, _bins in _table.groupby("chrom", sort=False):
             _bins = _bins.sort_values("bin")
             if _scheme == "по пикам":
-                _labels = balance_bins(_bins.valid.to_numpy(), 5, 4)
+                _labels = balance_bins(_bins.valid.to_numpy(), scan_split["n_folds"], scan_split["bins_per_fold"])
             else:
                 _labels = _coordinate_folds(_bins)
             for _f, _group in _bins.groupby(_labels):
@@ -328,7 +341,7 @@ def _(balance_bins, bin_peak_ids, bins_table, mo, np, pd, peak_bins_table):
 
     fold_table = pd.DataFrame(_rows)
     fold_table["natural_pct"] = (
-        100 * fold_table.pos_bp / (1024 * fold_table.valid.where(fold_table.valid > 0))
+        100 * fold_table.pos_bp / (scan_window["center_bp"] * fold_table.valid.where(fold_table.valid > 0))
     )
     fold_table = fold_table[[
         "chrom", "scheme", "fold", "bins", "valid", "pos", "pos_bp", "natural_pct", "peaks",
@@ -361,7 +374,7 @@ def _(balance_bins, bin_peak_ids, bins_table, mo, np, pd, peak_bins_table):
 
 
 @app.cell
-def _(mo, np, pilot_windows):
+def _(mo, np, pilot_windows, scan_window):
     _eligible = pilot_windows.loc[pilot_windows.valid_sequence]
     _removed = _eligible.loc[_eligible.boundary_excluded]
     chr14_windows = (
@@ -370,11 +383,11 @@ def _(mo, np, pilot_windows):
         .reset_index(drop=True)
     )
     _changes = np.flatnonzero(np.diff(chr14_windows.fold))
-    _gaps = np.diff(chr14_windows.start)[_changes] - 2048
+    _gaps = np.diff(chr14_windows.start)[_changes] - scan_window["input_bp"]
     _after = chr14_windows.groupby("fold").agg(
         valid=("start", "size"), pos=("pos_bp", lambda x: (x > 0).sum()), pos_bp=("pos_bp", "sum")
     )
-    _after["natural_pct"] = 100 * _after.pos_bp / (1024 * _after.valid)
+    _after["natural_pct"] = 100 * _after.pos_bp / (scan_window["center_bp"] * _after.valid)
     mo.vstack([
         mo.md(f"""
         ### chr14 после удаления пограничных окон

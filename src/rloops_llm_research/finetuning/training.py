@@ -11,9 +11,9 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from . import atomic_path
+from ..files import atomic_path
 from .dataset import SegmentationCollator, WindowDataset
-from .metrics import average_precision, binary_metrics, validation_threshold
+from .evaluation import average_precision, binary_metrics, validation_threshold
 from .model import SegmentationModel
 
 

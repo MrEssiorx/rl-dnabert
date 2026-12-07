@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..intervals import overlap_bounds
+
 
 def _checked_scores(scores):
     scores = np.asarray(scores)
@@ -243,9 +245,8 @@ def peak_errors(peaks, center_starts, labels, scores, *, threshold=0.5):
 
     ends = starts + width
     rows = []
-    for peak_start, peak_end in peaks:
-        first = int(np.searchsorted(ends, peak_start, side="right"))
-        stop = int(np.searchsorted(starts, peak_end, side="left"))
+    first_rows, stop_rows = overlap_bounds(starts, ends, *peaks.T)
+    for (peak_start, peak_end), first, stop in zip(peaks, first_rows, stop_rows, strict=True):
         if first >= stop:
             continue
         covered = 0
