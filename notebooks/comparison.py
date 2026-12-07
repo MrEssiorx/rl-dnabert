@@ -18,20 +18,22 @@ def _():
     import matplotlib
     import numpy as np
 
+    from rloops_llm_research.intervals import read_narrowpeak
+
     matplotlib.style.use('default')
-    return np, pd, plt
+    return np, pd, plt, read_narrowpeak
 
 
 @app.cell
-def _(pd):
-    data_s96 = pd.read_csv("data/rloop_S96.narrowPeak", sep='\t', header=None, names=["chr", "start", "end", "name", "score", "strand", "signalValue", "pValue", "qValue", "peak"])
+def _(read_narrowpeak):
+    data_s96 = read_narrowpeak("data/rlregions_S96.narrowPeak")
     data_s96["length"] = data_s96["end"] - data_s96["start"]
     return (data_s96,)
 
 
 @app.cell
-def _(pd):
-    data_drnh = pd.read_csv("data/rlregions_dRNH.narrowPeak", sep='\t', header=None, names=["chr", "start", "end", "name", "score", "strand", "signalValue", "pValue", "qValue", "peak"])
+def _(read_narrowpeak):
+    data_drnh = read_narrowpeak("data/rlregions_dRNH.narrowPeak")
     data_drnh["length"] = data_drnh["end"] - data_drnh["start"]
     return (data_drnh,)
 
@@ -110,54 +112,26 @@ def _(mo):
 
 @app.cell
 def _(data_drnh, data_s96, pd):
-    def grouped_intervals(frame):
-        groups = {}
-        for chrom, rows in frame.groupby("chr"):
-            intervals = sorted(zip(rows["start"], rows["end"]))
-            if any(left[1] > right[0] for left, right in zip(intervals, intervals[1:])):
-                raise ValueError(f"Overlapping peaks within one dataset on {chrom}")
-            groups[chrom] = intervals
-        return groups
+    from rloops_llm_research.intervals import CANONICAL_CHROMOSOMES, find_overlaps, require_disjoint
 
-    s96_intervals = grouped_intervals(data_s96)
-    drnh_intervals = grouped_intervals(data_drnh)
+    require_disjoint(data_s96)
+    require_disjoint(data_drnh)
 
-    def summarize(chroms, label):
-        n_s96 = sum(len(s96_intervals.get(chrom, ())) for chrom in chroms)
-        n_drnh = sum(len(drnh_intervals.get(chrom, ())) for chrom in chroms)
-        bases_s96 = sum(end - start for chrom in chroms for start, end in s96_intervals.get(chrom, ()))
-        bases_drnh = sum(end - start for chrom in chroms for start, end in drnh_intervals.get(chrom, ()))
-        hits_s96 = hits_drnh = pairs = shared_bases = 0
-        for chrom in chroms:
-            a, b = s96_intervals.get(chrom, ()), drnh_intervals.get(chrom, ())
-            i = j = 0
-            seen_a, seen_b = set(), set()
-            while i < len(a) and j < len(b):
-                shared = min(a[i][1], b[j][1]) - max(a[i][0], b[j][0])
-                if shared > 0:
-                    pairs += 1
-                    shared_bases += shared
-                    seen_a.add(i)
-                    seen_b.add(j)
-                if a[i][1] <= b[j][1]:
-                    i += 1
-                else:
-                    j += 1
-            hits_s96 += len(seen_a)
-            hits_drnh += len(seen_b)
-        union_bases = bases_s96 + bases_drnh - shared_bases
-        return dict(group=label, s96_peaks=n_s96, drnh_peaks=n_drnh,
-                    s96_with_overlap=hits_s96, drnh_with_overlap=hits_drnh,
-                    overlapping_pairs=pairs, shared_bp=shared_bases,
-                    union_bp=union_bases, jaccard_bp=shared_bases / union_bases)
+    def summarize(s96, drnh, label):
+        pairs = find_overlaps(s96, drnh)
+        shared = int(pairs.bp.sum())
+        union = int(s96.length.sum() + drnh.length.sum()) - shared
+        return dict(group=label, s96_peaks=len(s96), drnh_peaks=len(drnh),
+                    s96_with_overlap=pairs["query"].nunique(), drnh_with_overlap=pairs.target.nunique(),
+                    overlapping_pairs=len(pairs), shared_bp=shared,
+                    union_bp=union, jaccard_bp=shared / union), pairs
 
-    all_chroms = set(s96_intervals) | set(drnh_intervals)
-    primary_chroms = {f"chr{i}" for i in range(1, 23)} | {"chrX", "chrY"}
-    overlap_summary = pd.DataFrame([
-        summarize(all_chroms, "all contigs"),
-        summarize(primary_chroms, "chr1-22, chrX, chrY"),
-    ])
-    return drnh_intervals, overlap_summary, s96_intervals
+    primary_s96 = data_s96[data_s96.chrom.isin(CANONICAL_CHROMOSOMES)]
+    primary_drnh = data_drnh[data_drnh.chrom.isin(CANONICAL_CHROMOSOMES)]
+    all_summary, _ = summarize(data_s96, data_drnh, "all contigs")
+    _primary_summary, primary_pairs = summarize(primary_s96, primary_drnh, "chr1-22, chrX, chrY")
+    overlap_summary = pd.DataFrame([all_summary, _primary_summary])
+    return CANONICAL_CHROMOSOMES, overlap_summary, primary_drnh, primary_pairs, primary_s96
 
 
 @app.cell
@@ -180,26 +154,15 @@ def _(mo):
 
 
 @app.cell
-def _(drnh_intervals, overlap_summary, pd, s96_intervals):
-    primary_chroms_for_thresholds = {f"chr{i}" for i in range(1, 23)} | {"chrX", "chrY"}
-    s96_coverages = []
-    drnh_coverages = []
-    for chrom in primary_chroms_for_thresholds:
-        a, b = s96_intervals.get(chrom, ()), drnh_intervals.get(chrom, ())
-        a_overlap = [0] * len(a)
-        b_overlap = [0] * len(b)
-        i = j = 0
-        while i < len(a) and j < len(b):
-            shared = min(a[i][1], b[j][1]) - max(a[i][0], b[j][0])
-            if shared > 0:
-                a_overlap[i] += shared
-                b_overlap[j] += shared
-            if a[i][1] <= b[j][1]:
-                i += 1
-            else:
-                j += 1
-        s96_coverages.extend((covered, end - start) for (start, end), covered in zip(a, a_overlap))
-        drnh_coverages.extend((covered, end - start) for (start, end), covered in zip(b, b_overlap))
+def _(np, overlap_summary, pd, primary_drnh, primary_pairs, primary_s96):
+    def coverages(table, side):
+        lengths = table.length.to_numpy()
+        covered = np.zeros(len(lengths), dtype=np.int64)
+        np.add.at(covered, primary_pairs[side].to_numpy(), primary_pairs.bp.to_numpy())
+        return list(zip(covered, lengths, strict=True))
+
+    s96_coverages = coverages(primary_s96, "query")
+    drnh_coverages = coverages(primary_drnh, "target")
 
     primary_summary = overlap_summary.loc[overlap_summary["group"] == "chr1-22, chrX, chrY"].iloc[0]
     assert all(0 <= covered <= length for covered, length in s96_coverages + drnh_coverages)
@@ -282,23 +245,16 @@ def _(mo):
 
 
 @app.cell
-def _(mo, pd):
-    import io
-    import subprocess
-    import sys
+def _(CANONICAL_CHROMOSOMES, mo, primary_drnh, primary_s96):
     from pathlib import Path
 
-    annotation_dir = Path("data/annotations/gencode_v50_basic")
+    from rloops_llm_research.data.sources import ANNOTATION_PATHS
+    from rloops_llm_research.intervals import covered_bp, read_bed
+
     annotation_paths = {
-        name: annotation_dir / f"{name}.bed"
-        for name in ("promoter", "5utr", "exon", "intron", "3utr", "downstream", "distal_intergenic")
+        {"z_dna": "Z-DNA", "gq": "GQ"}.get(key, key): path
+        for key, path in ANNOTATION_PATHS.items()
     }
-    annotation_paths.update({
-        "pELS": Path("data/annotations/encode_v4_pELS.bed"),
-        "dELS": Path("data/annotations/encode_v4_dELS.bed"),
-        "Z-DNA": Path("data/annotations/flipons/z_dnaberthg38.primary.bed"),
-        "GQ": Path("data/annotations/flipons/gq_dnaberthg38.primary.bed"),
-    })
     annotation_paths.update({
         "GWAS": Path("data/annotations/gwas.bed"),
         "GWAS ∩ eQTL": Path("data/annotations/gwas_eqtl.bed"),
@@ -308,16 +264,6 @@ def _(mo, pd):
     })
     available = {name: path for name, path in annotation_paths.items() if path.is_file()}
     missing = [name for name in annotation_paths if name not in available]
-    if available:
-        command = [sys.executable, "scripts/interval_overlap.py",
-                   "--query", "S9.6=data/rlregions_S96.narrowPeak",
-                   "--query", "dRNH=data/rlregions_dRNH.narrowPeak"]
-        for _annotation_name, _annotation_path in available.items():
-            command.extend(("--annotation", f"{_annotation_name}={_annotation_path}"))
-        result = subprocess.run(command, check=True, capture_output=True, text=True)
-        annotation_overlap = pd.read_csv(io.StringIO(result.stdout))
-    else:
-        annotation_overlap = pd.DataFrame()
     _labels = {
         "promoter": "Promoter", "5utr": "5′UTR", "exon": "Exon",
         "intron": "Intron", "3utr": "3′UTR", "downstream": "Downstream",
@@ -329,18 +275,13 @@ def _(mo, pd):
         "GWAS ∩ edQTL": "GWAS ∩ edQTL", "OMIM": "OMIM",
     }
     _lines = ["| Категория | S9.6 | dRNH |", "| --- | ---: | ---: |"]
-    for _key in annotation_paths:
-        _subset = annotation_overlap.loc[annotation_overlap["annotation"] == _key] if not annotation_overlap.empty else pd.DataFrame()
-        if len(_subset) == 2:
-            _values = dict(zip(_subset["query"], _subset["percent"]))
-            _lines.append(f"| {_labels[_key]} | {_values['S9.6']:.2f}% | {_values['dRNH']:.2f}% |")
+    for _key, _path in available.items():
+        _bed = read_bed(_path, chromosomes=CANONICAL_CHROMOSOMES)
+        _s96 = 100 * (covered_bp(primary_s96, _bed) > 0).mean()
+        _drnh = 100 * (covered_bp(primary_drnh, _bed) > 0).mean()
+        _lines.append(f"| {_labels[_key]} | {_s96:.2f}% | {_drnh:.2f}% |")
     _note = ("\n\nПока нет локальных данных: " + ", ".join(_labels[_key] for _key in missing) + ".") if missing else ""
     mo.md("\n".join(_lines) + _note)
-    return
-
-
-@app.cell
-def _():
     return
 
 

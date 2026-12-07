@@ -8,29 +8,25 @@ The source files are private local inputs; artifacts/ holds derived summaries.
 
 import marimo
 
+__generated_with = "0.25.1"
 app = marimo.App(width="medium")
 
 
 @app.cell
 def _():
-    from pathlib import Path
-    import hashlib
+    import marimo as mo
     import numpy as np
     import pandas as pd
 
-    root = Path("data/individual_peaks")
-    canon = {f"chr{i}" for i in range(1, 23)} | {"chrX", "chrY"}
-    manifest = pd.read_csv(root / "samplesForConsensus.tsv", sep="\t")
+    from rloops_llm_research.data.sources import CONSENSUS_MANIFEST, RLBASE_PEAKS
+    from rloops_llm_research.files import sha256
+    from rloops_llm_research.intervals import CANONICAL_CHROMOSOMES, overlap_bounds, overlap_bp, read_bed
+
+    root = CONSENSUS_MANIFEST.parent
+    manifest = pd.read_csv(CONSENSUS_MANIFEST, sep="\t")
     manifest = manifest[manifest.ip_type.isin(["S9.6", "dRNH"])].copy()
     assert len(manifest) == 247 and manifest.experiment.is_unique
     assert manifest.groupby("ip_type").size().to_dict() == {"S9.6": 191, "dRNH": 56}
-
-    def digest(path):
-        h = hashlib.sha256()
-        with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                h.update(block)
-        return h.hexdigest()
 
     def summary(widths):
         q = np.quantile(widths, [0.25, 0.5, 0.75, 0.9, 0.95, 0.99])
@@ -38,17 +34,19 @@ def _():
                     q95=q[4], q99=q[5], pct_ge_2500=100*np.mean(widths >= 2500),
                     pct_ge_5000=100*np.mean(widths >= 5000))
 
-    return canon, digest, manifest, np, pd, root, summary
+    return (
+        CANONICAL_CHROMOSOMES, RLBASE_PEAKS, manifest, mo, np, overlap_bounds,
+        overlap_bp, pd, read_bed, root, sha256, summary,
+    )
 
 
 @app.cell
-def _(canon, np, pd, summary):
+def _(CANONICAL_CHROMOSOMES, RLBASE_PEAKS, read_bed, summary):
     consensus = {}
     consensus_summary = []
-    for cons_mode, stem in [("S9.6", "S96"), ("dRNH", "dRNH")]:
-        raw = pd.read_csv(f"data/rlregions_{stem}.narrowPeak", sep="\t", header=None,
-                          usecols=[0, 1, 2], names=["chr", "start", "end"])
-        raw = raw[raw.chr.isin(canon)].copy().sort_values(["chr", "start"])
+    for cons_mode, path in RLBASE_PEAKS.items():
+        raw = read_bed(path, chromosomes=CANONICAL_CHROMOSOMES)
+        raw = raw.sort_values(["chrom", "start"])
         raw["width"] = raw.end - raw.start
         assert (raw.width > 0).all()
         consensus[cons_mode] = raw.reset_index(drop=True)
@@ -57,7 +55,61 @@ def _(canon, np, pd, summary):
 
 
 @app.cell
-def _(canon, consensus, digest, manifest, np, pd, root, summary):
+def _(CANONICAL_CHROMOSOMES, np, pd, root, sha256, summary):
+    def read_source_sample(sample):
+        path = root / f"{sample.experiment}_hg38.broadPeak"
+        peaks = pd.read_csv(
+            path, sep="\t", header=None, usecols=[0, 1, 2, 8],
+            names=["chrom", "start", "end", "qscore"],
+        )
+        q_filtered = peaks.qscore > 1.3
+        n_all_q = int(q_filtered.sum())
+        peaks = peaks[q_filtered & peaks.chrom.isin(CANONICAL_CHROMOSOMES)].copy()
+        peaks["width"] = peaks.end - peaks.start
+        if peaks.empty or (peaks.width <= 0).any():
+            raise ValueError(f"No valid canonical peaks or invalid width: {path}")
+        widths = peaks.width.to_numpy(dtype=np.int32)
+        audit = dict(
+            experiment=sample.experiment, study=sample.study, PMID=sample.PMID,
+            mode=sample.mode, ip_type=sample.ip_type, manifest_numPeaks=sample.numPeaks,
+            s3_numPeaks=n_all_q, matches_manifest=n_all_q == sample.numPeaks,
+            sha256=sha256(path), **summary(widths),
+        )
+        return peaks, widths, audit
+
+    return (read_source_sample,)
+
+
+@app.cell
+def _(np, overlap_bounds, overlap_bp):
+    def strongest_source_hits(source, consensus_peaks, experiment):
+        """One strongest source interval for each intersected consensus peak."""
+        for chrom, group in source.groupby("chrom", sort=False):
+            local = consensus_peaks[consensus_peaks.chrom == chrom]
+            if local.empty:
+                continue
+            intervals = group.sort_values("start")[["start", "end"]].to_numpy(dtype=np.int64)
+            starts, ends = intervals.T
+            if np.any(starts[1:] < ends[:-1]):
+                raise ValueError(f"Overlapping source broadPeaks: {experiment}, {chrom}")
+            local_starts = local.start.to_numpy(dtype=np.int64)
+            local_ends = local.end.to_numpy(dtype=np.int64)
+            left, right = overlap_bounds(starts, ends, local_starts, local_ends)
+            local_idx = local.index.to_numpy()
+            for row in np.flatnonzero(right > left):
+                start, end = int(local_starts[row]), int(local_ends[row])
+                candidates = slice(left[row], right[row])
+                bp = overlap_bp(start, end, starts[candidates], ends[candidates])
+                best = int(np.argmax(bp))
+                source_index = left[row] + best
+                key = (experiment, chrom, int(starts[source_index]), int(ends[source_index]))
+                yield local_idx[row], bp[best] / (end - start), end - start, key
+
+    return (strongest_source_hits,)
+
+
+@app.cell
+def _(consensus, manifest, np, pd, read_source_sample, strongest_source_hits, summary):
     # Source files matching the archived manifest are used for attribution.
     # Each complete broadPeak set is an upper bound on the original random
     # 5000-peak subsample. Mismatched files remain in the audit, not here.
@@ -81,63 +133,26 @@ def _(canon, consensus, digest, manifest, np, pd, root, summary):
     per_sample = []
     pooled = {"S9.6": [], "dRNH": []}
     for rec in manifest.itertuples():
-        path = root / f"{rec.experiment}_hg38.broadPeak"
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        peaks = pd.read_csv(path, sep="\t", header=None, usecols=[0, 1, 2, 8],
-                            names=["chr", "start", "end", "qscore"])
-        n_all_q = int((peaks.qscore > 1.3).sum())
-        matches_manifest = n_all_q == rec.numPeaks
-        peaks = peaks[(peaks.qscore > 1.3) & peaks.chr.isin(canon)].copy()
-        peaks["width"] = peaks.end - peaks.start
-        if len(peaks) == 0 or (peaks.width <= 0).any():
-            raise ValueError(f"No valid canonical peaks or invalid width: {path}")
-        widths = peaks.width.to_numpy(dtype=np.int32)
-        per_sample.append(dict(experiment=rec.experiment, study=rec.study,
-                               PMID=rec.PMID, mode=rec.mode, ip_type=rec.ip_type,
-                               manifest_numPeaks=rec.numPeaks, s3_numPeaks=n_all_q,
-                               matches_manifest=matches_manifest, sha256=digest(path),
-                               **summary(widths)))
-        if not matches_manifest:
+        peaks, widths, audit = read_source_sample(rec)
+        per_sample.append(audit)
+        if not audit["matches_manifest"]:
             continue
         pooled[rec.ip_type].append(widths)
-        selection_probability = 5000 / n_all_q
-
-        target = consensus[rec.ip_type]
-        for chrom, group in peaks.groupby("chr", sort=False):
-            local = target[target.chr == chrom]
-            if local.empty:
-                continue
-            intervals = group.sort_values("start")
-            starts = intervals.start.to_numpy(dtype=np.int64)
-            ends = intervals.end.to_numpy(dtype=np.int64)
-            if np.any(starts[1:] < ends[:-1]):
-                raise ValueError(f"Overlapping source broadPeaks: {path}, {chrom}")
-            local_starts = local.start.to_numpy(dtype=np.int64)
-            local_ends = local.end.to_numpy(dtype=np.int64)
-            left = np.searchsorted(ends, local_starts, side="right")
-            right = np.searchsorted(starts, local_ends, side="left")
-            local_idx = local.index.to_numpy()
-            for j in np.flatnonzero(right > left):
-                source_start, source_end = int(local_starts[j]), int(local_ends[j])
-                overlaps = np.minimum(ends[left[j]:right[j]], source_end) - np.maximum(starts[left[j]:right[j]], source_start)
-                fraction = overlaps.max() / (source_end - source_start)
-                idx = local_idx[j]
-                max_fraction[rec.ip_type][idx] = max(max_fraction[rec.ip_type][idx], fraction)
-                n_supporting_samples[rec.ip_type][idx] += 1
-                if fraction >= 0.8:
-                    n_source_ge80[rec.ip_type][idx] += 1
-                    expected_selected_ge80[rec.ip_type][idx] += selection_probability
-                if fraction >= 0.95:
-                    n_source_ge95[rec.ip_type][idx] += 1
-                    expected_selected_ge95[rec.ip_type][idx] += selection_probability
-                    mode_carriers[(rec.ip_type, rec.mode)][idx] += 1
-                    if fraction > 0.95:
-                        best = left[j] + int(np.argmax(overlaps))
-                        key = (rec.experiment, chrom, int(starts[best]), int(ends[best]))
-                        for cover_threshold in (0, 2500, 5000):
-                            if source_end - source_start > cover_threshold:
-                                unique_covering_peaks[(cover_threshold, rec.ip_type, rec.mode)].add(key)
+        selection_probability = 5000 / audit["s3_numPeaks"]
+        for idx, fraction, width, key in strongest_source_hits(peaks, consensus[rec.ip_type], rec.experiment):
+            max_fraction[rec.ip_type][idx] = max(max_fraction[rec.ip_type][idx], fraction)
+            n_supporting_samples[rec.ip_type][idx] += 1
+            if fraction >= 0.8:
+                n_source_ge80[rec.ip_type][idx] += 1
+                expected_selected_ge80[rec.ip_type][idx] += selection_probability
+            if fraction >= 0.95:
+                n_source_ge95[rec.ip_type][idx] += 1
+                expected_selected_ge95[rec.ip_type][idx] += selection_probability
+                mode_carriers[(rec.ip_type, rec.mode)][idx] += 1
+                if fraction > 0.95:
+                    for cover_threshold in (0, 2500, 5000):
+                        if width > cover_threshold:
+                            unique_covering_peaks[(cover_threshold, rec.ip_type, rec.mode)].add(key)
 
     sample_table = pd.DataFrame(per_sample)
     pooled_widths = {pooled_mode: np.concatenate(arrays) for pooled_mode, arrays in pooled.items()}
@@ -173,7 +188,10 @@ def _(consensus, np, pooled_widths):
 
 
 @app.cell
-def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge95, max_fraction, mode_carriers, n_source_ge80, n_source_ge95, n_supporting_samples, pd, pooled_summary, sample_table, unique_covering_peaks):
+def _(
+    consensus, expected_selected_ge80, expected_selected_ge95, max_fraction,
+    n_source_ge80, n_source_ge95, n_supporting_samples, pd,
+):
     out = []
     for attrib_mode, attrib_table in consensus.items():
         attrib_frame = attrib_table.copy()
@@ -186,6 +204,11 @@ def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge
         attrib_frame["expected_selected_samples_covering_95pct"] = expected_selected_ge95[attrib_mode]
         out.append(attrib_frame)
     attribution = pd.concat(out, ignore_index=True)
+    return (attribution,)
+
+
+@app.cell
+def _(attribution, pd):
     by_mode = []
     for (attrib_group_mode, width_group), subset in attribution.groupby(
         ["ip_type", pd.cut(attribution.width, [0, 2500, 5000, 10000, float("inf")],
@@ -201,13 +224,11 @@ def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge
                             median_n_cover95=subset.n_source_samples_covering_95pct.median(),
                             median_expected_selected_cover95=subset.expected_selected_samples_covering_95pct.median()))
     by_mode = pd.DataFrame(by_mode)
-    sample_table.to_csv("artifacts/source_peak_widths_by_sample.tsv", sep="\t", index=False)
-    sample_table.loc[~sample_table.matches_manifest,
-                     ["experiment", "study", "mode", "ip_type", "manifest_numPeaks", "s3_numPeaks", "sha256"]].to_csv(
-                         "artifacts/source_peak_mismatches.tsv", sep="\t", index=False)
-    pooled_summary.to_csv("artifacts/source_peak_widths_pooled.tsv", sep="\t", index=False)
-    attribution.to_csv("artifacts/consensus_source_overlap.tsv", sep="\t", index=False)
-    by_mode.to_csv("artifacts/consensus_source_overlap_summary.tsv", sep="\t", index=False)
+    return (by_mode,)
+
+
+@app.cell
+def _(attribution, consensus, mode_carriers, pd, unique_covering_peaks):
     carrier_summary = []
     for (carrier_group, carrier_mode), carrier_counts in mode_carriers.items():
         long_mask = consensus[carrier_group].width.to_numpy() >= 5000
@@ -218,7 +239,6 @@ def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge
                                     median_n_carriers=float(pd.Series(long_counts).median()),
                                     mean_n_carriers=float(long_counts.mean())))
     carrier_summary = pd.DataFrame(carrier_summary)
-    carrier_summary.to_csv("artifacts/long_consensus_carrier_modes.tsv", sep="\t", index=False)
     long_summary = []
     for bound_group, threshold, missing_samples in [("S9.6", 28, 5), ("dRNH", 8, 1)]:
         long_peaks = attribution[(attribution.ip_type == bound_group) & (attribution.width >= 5000)]
@@ -232,7 +252,6 @@ def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge
                                      median_expected_selected=expected.median(),
                                      pct_upper_bound_below_threshold=100*((carriers + missing_samples) < threshold).mean()))
     long_summary = pd.DataFrame(long_summary)
-    long_summary.to_csv("artifacts/long_consensus_support_bounds.tsv", sep="\t", index=False)
     covering_modes = pd.DataFrame(
         [(width_cutoff, cover_group, cover_mode, len(peak_set))
          for (width_cutoff, cover_group, cover_mode), peak_set in unique_covering_peaks.items()],
@@ -245,21 +264,58 @@ def _(consensus, consensus_summary, expected_selected_ge80, expected_selected_ge
         covering_modes.groupby("consensus_width_gt_bp").n_unique_covering_peaks.transform("sum"))
     covering_modes = covering_modes.sort_values(["consensus_width_gt_bp", "ip_type", "n_unique_covering_peaks"],
                                                  ascending=[True, True, False])
-    covering_modes.to_csv("artifacts/covering_source_peaks_by_mode.tsv", sep="\t", index=False)
-    return attribution, by_mode, carrier_summary, covering_modes, long_summary, pooled_summary, sample_table
+    return carrier_summary, covering_modes, long_summary
 
 
 @app.cell
-def _(by_mode, carrier_summary, consensus_summary, covering_modes, long_summary, pooled_summary, sample_table):
-    print("Consensus widths:", consensus_summary)
-    print("Pooled individual widths:\n", pooled_summary.to_string(index=False))
-    print("Manifest mismatches:\n", sample_table.loc[~sample_table.matches_manifest,
-          ["experiment", "mode", "manifest_numPeaks", "s3_numPeaks"]].to_string(index=False))
-    print("Sample medians by mode (matching only):\n", sample_table[sample_table.matches_manifest].groupby("mode").median(numeric_only=True)[["median", "q90"]].to_string())
-    print("Local source overlap:\n", by_mode.to_string(index=False))
-    print("Modes providing >=95% overlap to >=5kb consensus peaks:\n", carrier_summary.to_string(index=False))
-    print("Long-peak support bounds:\n", long_summary.to_string(index=False))
-    print("Unique source peaks covering >95% of a consensus peak above each width cutoff:\n", covering_modes.to_string(index=False))
+def _(attribution, by_mode, carrier_summary, covering_modes, long_summary, pooled_summary, sample_table):
+    sample_table.to_csv("artifacts/source_peak_widths_by_sample.tsv", sep="\t", index=False)
+    sample_table.loc[~sample_table.matches_manifest,
+                     ["experiment", "study", "mode", "ip_type", "manifest_numPeaks", "s3_numPeaks", "sha256"]].to_csv(
+                         "artifacts/source_peak_mismatches.tsv", sep="\t", index=False)
+    pooled_summary.to_csv("artifacts/source_peak_widths_pooled.tsv", sep="\t", index=False)
+    attribution.rename(columns={"chrom": "chr"}).to_csv(
+        "artifacts/consensus_source_overlap.tsv", sep="\t", index=False,
+    )
+    by_mode.to_csv("artifacts/consensus_source_overlap_summary.tsv", sep="\t", index=False)
+    carrier_summary.to_csv("artifacts/long_consensus_carrier_modes.tsv", sep="\t", index=False)
+    long_summary.to_csv("artifacts/long_consensus_support_bounds.tsv", sep="\t", index=False)
+    covering_modes.to_csv("artifacts/covering_source_peaks_by_mode.tsv", sep="\t", index=False)
+    return
+
+
+@app.cell
+def _(consensus_summary, mo, pd, pooled_summary, sample_table):
+    _mismatches = sample_table.loc[
+        ~sample_table.matches_manifest, ["experiment", "mode", "manifest_numPeaks", "s3_numPeaks"],
+    ]
+    _sample_medians = (
+        sample_table[sample_table.matches_manifest].groupby("mode")
+        .median(numeric_only=True)[["median", "q90"]].reset_index()
+    )
+    mo.vstack([
+        mo.md("## Ширины консенсусных и исходных пиков"),
+        mo.ui.table(pd.DataFrame(consensus_summary), selection=None),
+        mo.ui.table(pooled_summary, selection=None),
+        mo.md("### Медианы по способу измерения"),
+        mo.ui.table(_sample_medians, selection=None),
+        mo.md("### Несовпадения с манифестом RLBase"),
+        mo.ui.table(_mismatches, selection=None),
+    ])
+    return
+
+
+@app.cell
+def _(by_mode, carrier_summary, covering_modes, long_summary, mo):
+    mo.vstack([
+        mo.md("## Поддержка консенсуса отдельными экспериментами"),
+        mo.ui.table(by_mode, selection=None),
+        mo.md("### Поддержка длинных пиков"),
+        mo.ui.table(carrier_summary, selection=None),
+        mo.ui.table(long_summary, selection=None),
+        mo.md("### Исходные пики, покрывающие более 95% консенсусного пика"),
+        mo.ui.table(covering_modes, selection=None),
+    ])
     return
 
 
