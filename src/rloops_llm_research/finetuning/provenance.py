@@ -33,14 +33,18 @@ def input_hashes(data: dict) -> dict:
 
 def code_version() -> dict:
     def git(*args: str) -> str | None:
-        result = subprocess.run(
-            ["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False,
+            )
+        except FileNotFoundError:
+            return None
         return result.stdout.strip() if result.returncode == 0 else None
 
+    submitted_commit = os.environ.get("RLOOPS_CODE_COMMIT")
     return {
-        "commit": git("rev-parse", "HEAD"),
-        "status": git("status", "--short"),
+        "commit": submitted_commit or git("rev-parse", "HEAD"),
+        "status": None if submitted_commit else git("status", "--short"),
         "sha256": {
             str(path.relative_to(ROOT)): sha256(path)
             for path in sorted([
